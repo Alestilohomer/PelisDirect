@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addons>
+<addon id="repository.pelisdirect" name="PelisDirect Repository" version="1.0.0" provider-name="PelisDirect">
+    <extension point="xbmc.addon.repository" name="PelisDirect Repository">
+        <dir>
+            <info compressed="false">https://raw.githubusercontent.com/Alestilohomer/PelisDirect/main/repo/addons.xml</info>
+            <checksum>https://raw.githubusercontent.com/Alestilohomer/PelisDirect/main/repo/addons.xml.md5</checksum>
+            <datadir zip="true">https://raw.githubusercontent.com/Alestilohomer/PelisDirect/main/repo/</datadir>
+        </dir>
+    </extension>
+    <extension point="xbmc.addon.metadata">
+        <summary lang="es_ES">Repositorio oficial de PelisDirect</summary>
+        <platform>all</platform>
+    </extension>
+</addon>
+<addon id="plugin.video.pelisdirect" name="PelisDirect" version="1.0.1" provider-name="PelisDirect">
+    <requires>
+        <import addon="xbmc.python" version="3.0.1"/>
+        <import addon="script.module.requests" version="2.25.1"/>
+    </requires>
+    <extension point="xbmc.python.pluginsource" library="default.py">
+        <provides>video</provides>
+    </extension>
+    <extension point="xbmc.addon.metadata">
+        <summary lang="es_ES">Catálogos y reproducción directa con PeLiS, AIOMetadata y AllDebrid</summary>
+        <platform>all</platform>
+        <assets>
+            <icon>icon.png</icon>
+            <fanart>fanart.jpg</fanart>
+        </assets>
+    </extension>
+</addon>
+</addons>
