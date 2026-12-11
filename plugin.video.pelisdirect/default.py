@@ -81,7 +81,7 @@ def build_art_dict(poster="", background="", clearlogo="", thumb=""):
 
 
 def abort_resolved_play_silently(poster="", background="", clearlogo=""):
-    """Cierra la petición de reproducción sin disparar el pop-up nativo de error de Kodi."""
+    """Cierra la petición de reproducción e intenta limpiar diálogos de error rápidos."""
     if HANDLE >= 0:
         try:
             li = xbmcgui.ListItem(path="")
@@ -92,6 +92,17 @@ def abort_resolved_play_silently(poster="", background="", clearlogo=""):
             xbmcplugin.setResolvedUrl(HANDLE, False, li)
         except Exception:
             pass
+    try:
+        for _ in range(3):
+            xbmc.sleep(60)
+            if xbmc.getCondVisibility("Window.IsVisible(okdialog)"):
+                xbmc.executebuiltin("Dialog.Close(okdialog,true)")
+                break
+            if xbmc.getCondVisibility("Window.IsVisible(yesnodialog)"):
+                xbmc.executebuiltin("Dialog.Close(yesnodialog,true)")
+                break
+    except Exception:
+        pass
 
 
 def build_plugin_url(query_params):
