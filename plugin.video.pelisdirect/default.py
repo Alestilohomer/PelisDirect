@@ -620,7 +620,7 @@ def add_catalog_directory_item(cat, source, logo=""):
 
 
 def list_root_catalogs(cfg, force_refresh=False):
-    if HANDLE < 0:
+    if HANDLE < 0 and not force_refresh:
         return
 
     sources = [("pelis", "PeLiS", cfg.get("manifest_url") or "")]
@@ -668,6 +668,37 @@ def list_root_catalogs(cfg, force_refresh=False):
     aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
     aio_logo = str(aio_manifest.get("logo") or pelis_logo).strip()
 
+    valid_pelis = [c for c in pelis_catalogs if isinstance(c, dict) and str(c.get("id") or "").strip()]
+    valid_aio = [
+        c for c in aio_catalogs
+        if isinstance(c, dict)
+        and str(c.get("id") or "").strip()
+        and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
+    ]
+    total_cats = len(valid_pelis) + len(valid_aio)
+
+    if force_refresh:
+        if not cfg.get("manifest_url"):
+            notify(ADDON_NAME, "Falta URL de PeLiS en config.json", xbmcgui.NOTIFICATION_WARNING)
+        elif not pelis_ok and not aio_ok:
+            notify(ADDON_NAME, "Error descargando catálogos (0 añadidos)", xbmcgui.NOTIFICATION_ERROR)
+        else:
+            notify(
+                ADDON_NAME,
+                "{0} catálogos cargados (PeLiS: {1} · AIO: {2})".format(
+                    total_cats, len(valid_pelis), len(valid_aio)
+                ),
+                xbmcgui.NOTIFICATION_INFO,
+            )
+
+    if HANDLE < 0:
+        if force_refresh:
+            try:
+                xbmc.executebuiltin("Container.Refresh")
+            except Exception:
+                pass
+        return
+
     for cat in pelis_catalogs:
         if isinstance(cat, dict):
             add_catalog_directory_item(cat, source="pelis", logo=pelis_logo)
@@ -713,28 +744,6 @@ def list_root_catalogs(cfg, force_refresh=False):
     if pelis_logo:
         li_cfg.setArt({"icon": pelis_logo, "thumb": pelis_logo})
     xbmcplugin.addDirectoryItem(HANDLE, cfg_url, li_cfg, isFolder=False)
-
-    if force_refresh:
-        valid_pelis = [c for c in pelis_catalogs if isinstance(c, dict) and str(c.get("id") or "").strip()]
-        valid_aio = [
-            c for c in aio_catalogs
-            if isinstance(c, dict)
-            and str(c.get("id") or "").strip()
-            and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
-        ]
-        total_cats = len(valid_pelis) + len(valid_aio)
-        if not cfg.get("manifest_url"):
-            notify(ADDON_NAME, "Falta URL de PeLiS en config.json", xbmcgui.NOTIFICATION_WARNING)
-        elif not pelis_ok and not aio_ok:
-            notify(ADDON_NAME, "Error descargando catálogos (0 añadidos)", xbmcgui.NOTIFICATION_ERROR)
-        else:
-            notify(
-                ADDON_NAME,
-                "{0} catálogos cargados (PeLiS: {1} · AIO: {2})".format(
-                    total_cats, len(valid_pelis), len(valid_aio)
-                ),
-                xbmcgui.NOTIFICATION_INFO,
-            )
 
     xbmcplugin.setContent(HANDLE, "files")
     close_handle(succeeded=True, cache_to_disc=not force_refresh)
