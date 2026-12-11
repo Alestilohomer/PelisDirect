@@ -1,0 +1,82 @@
+name: Build Kodi Repository
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugin.video.pelisdirect/**"
+      - "repo/repository.pelisdirect/addon.xml"
+      - ".github/workflows/build-repo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build zips, addons.xml and md5
+        run: |
+          python3 -c '
+          import hashlib, os, shutil, xml.etree.ElementTree as ET, zipfile
+
+          repo_dir = "repo"
+          addon_dirs = [
+              ("repository.pelisdirect", os.path.join(repo_dir, "repository.pelisdirect")),
+              ("plugin.video.pelisdirect", "plugin.video.pelisdirect"),
+          ]
+
+          xml_parts = ["<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<addons>\n"]
+
+          for addon_id, src_dir in addon_dirs:
+              src_xml = os.path.join(src_dir, "addon.xml")
+              root_el = ET.parse(src_xml).getroot()
+              ver = root_el.attrib.get("version", "1.0.0")
+
+              dst_dir = os.path.join(repo_dir, addon_id)
+              os.makedirs(dst_dir, exist_ok=True)
+              dst_xml = os.path.join(dst_dir, "addon.xml")
+              if os.path.abspath(src_xml) != os.path.abspath(dst_xml):
+                  shutil.copy2(src_xml, dst_xml)
+
+              zip_path = os.path.join(dst_dir, f"{addon_id}-{ver}.zip")
+              with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                  for root, _, files in os.walk(src_dir):
+                      for fn in files:
+                          if fn.endswith(".zip"):
+                              continue
+                          full_p = os.path.join(root, fn)
+                          rel_p = os.path.relpath(full_p, os.path.dirname(src_dir))
+                          zf.write(full_p, rel_p)
+
+              with open(dst_xml, "r", encoding="utf-8") as f:
+                  lines = [ln for ln in f.read().splitlines() if not ln.strip().startswith("<?xml")]
+                  xml_parts.append("\n".join(lines) + "\n")
+
+          xml_parts.append("</addons>\n")
+          xml_content = "".join(xml_parts)
+
+          with open(os.path.join(repo_dir, "addons.xml"), "w", encoding="utf-8") as f:
+              f.write(xml_content)
+
+          md5_hash = hashlib.md5(xml_content.encode("utf-8")).hexdigest()
+          with open(os.path.join(repo_dir, "addons.xml.md5"), "w", encoding="utf-8") as f:
+              f.write(md5_hash + "\n")
+
+          print("Build completado. MD5:", md5_hash)
+          '
+
+      - name: Commit and push generated repo files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add repo/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update Kodi repository artifacts"
+            git push
+          fi
