@@ -60,12 +60,35 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def abort_resolved_play_silently():
+def build_art_dict(poster="", background="", clearlogo="", thumb=""):
+    art = {}
+    p = str(poster or "").strip()
+    bg = str(background or "").strip()
+    lg = str(clearlogo or "").strip()
+    th = str(thumb or p or bg).strip()
+    if p:
+        art["poster"] = p
+        art["thumb"] = p
+    if th:
+        art["thumb"] = th
+    if bg:
+        art["fanart"] = bg
+        art["landscape"] = bg
+    if lg:
+        art["clearlogo"] = lg
+        art["logo"] = lg
+    return art
+
+
+def abort_resolved_play_silently(poster="", background="", clearlogo=""):
     """Cierra la petición de reproducción sin disparar el pop-up nativo de error de Kodi."""
     if HANDLE >= 0:
         try:
             li = xbmcgui.ListItem(path="")
             li.setProperty("IsPlayable", "false")
+            art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+            if art:
+                li.setArt(art)
             xbmcplugin.setResolvedUrl(HANDLE, False, li)
         except Exception:
             pass
@@ -580,18 +603,12 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
     thumbnail = str(meta_obj.get("thumbnail") or poster or background).strip()
     resolved_logo = str(clearlogo_url or meta_obj.get("logo") or meta_obj.get("clearlogo") or "").strip()
 
-    art = {}
-    if poster:
-        art["poster"] = poster
-        art["thumb"] = poster
-    if thumbnail:
-        art["thumb"] = thumbnail
-    if background:
-        art["fanart"] = background
-        art["landscape"] = background
-    if resolved_logo:
-        art["clearlogo"] = resolved_logo
-        art["logo"] = resolved_logo
+    art = build_art_dict(
+        poster=poster,
+        background=background,
+        clearlogo=resolved_logo,
+        thumb=thumbnail,
+    )
     if art:
         list_item.setArt(art)
 
@@ -822,6 +839,8 @@ def render_metas_directory(metas, default_type="movie", source="pelis"):
             continue
 
         clearlogo_url = logos_by_idx.get(idx, "")
+        poster_url = str(meta.get("poster") or "").strip()
+        bg_url = str(meta.get("background") or meta.get("fanart") or "").strip()
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
         li = xbmcgui.ListItem(label=title)
         apply_meta_artwork_and_info(
@@ -838,8 +857,8 @@ def render_metas_directory(metas, default_type="movie", source="pelis"):
                 "meta_type": item_type,
                 "series_id": item_id,
                 "title": title,
-                "poster": str(meta.get("poster") or ""),
-                "background": str(meta.get("background") or ""),
+                "poster": poster_url,
+                "background": bg_url,
                 "clearlogo": clearlogo_url,
             })
             xbmcplugin.addDirectoryItem(HANDLE, target_url, li, isFolder=True)
@@ -852,6 +871,9 @@ def render_metas_directory(metas, default_type="movie", source="pelis"):
                 "media_type": "movie",
                 "media_id": item_id,
                 "title": title,
+                "poster": poster_url,
+                "background": bg_url,
+                "clearlogo": clearlogo_url,
             })
             xbmcplugin.addDirectoryItem(HANDLE, target_url, li, isFolder=False)
         count += 1
@@ -1120,15 +1142,7 @@ def list_series_seasons(cfg, params):
         info_tag.setTVShowTitle(series_title)
         info_tag.setSeason(s_num)
         info_tag.setMediaType("season")
-        art = {}
-        if poster:
-            art["poster"] = poster
-            art["thumb"] = poster
-        if background:
-            art["fanart"] = background
-        if clearlogo:
-            art["clearlogo"] = clearlogo
-            art["logo"] = clearlogo
+        art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
         if art:
             li.setArt(art)
         xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
@@ -1200,16 +1214,7 @@ def list_season_episodes(cfg, params):
             info_tag.setPlot(overview)
         info_tag.setMediaType("episode")
 
-        art = {}
-        if thumb:
-            art["thumb"] = thumb
-        if poster:
-            art["poster"] = poster
-        if background:
-            art["fanart"] = background
-        if clearlogo:
-            art["clearlogo"] = clearlogo
-            art["logo"] = clearlogo
+        art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=thumb)
         if art:
             li.setArt(art)
 
@@ -1220,6 +1225,9 @@ def list_season_episodes(cfg, params):
             "media_type": "series",
             "media_id": ep_id,
             "title": full_title,
+            "poster": poster,
+            "background": background,
+            "clearlogo": clearlogo,
         })
         xbmcplugin.addDirectoryItem(HANDLE, play_url, li, isFolder=False)
 
@@ -1574,11 +1582,15 @@ def resolve_stream_target(stream_obj, apikey, resolve_enabled):
 
 
 def play_media(cfg, params):
+    poster = clean_val(params.get("poster"))
+    background = clean_val(params.get("background"))
+    clearlogo = clean_val(params.get("clearlogo"))
+
     if not cfg["manifest_url"]:
         cfg = configure_dialog(prompt_if_missing=True)
     if not cfg or not cfg["manifest_url"]:
         notify(ADDON_NAME, "Falta la URL del manifest.json de PeLiS", xbmcgui.NOTIFICATION_ERROR)
-        abort_resolved_play_silently()
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
     manifest_url = cfg["manifest_url"]
@@ -1617,7 +1629,7 @@ def play_media(cfg, params):
 
     if not media_id:
         notify(ADDON_NAME, "No se pudo obtener ID de contenido", xbmcgui.NOTIFICATION_WARNING)
-        abort_resolved_play_silently()
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
     stream_endpoint = build_stream_url(manifest_url, media_type, media_id)
@@ -1630,13 +1642,13 @@ def play_media(cfg, params):
     except Exception as exc:
         log(f"Error consultando PeLiS: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al consultar PeLiS", xbmcgui.NOTIFICATION_ERROR)
-        abort_resolved_play_silently()
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
     raw_streams = payload.get("streams") or []
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
-        abort_resolved_play_silently()
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
     streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
@@ -1644,19 +1656,22 @@ def play_media(cfg, params):
 
     idx = xbmcgui.Dialog().select(f"Selecciona enlace: {title or 'PeLiS'}", labels)
     if idx < 0:
-        abort_resolved_play_silently()
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
     chosen = streams[idx]
     final_url = resolve_stream_target(chosen, apikey, resolve_enabled)
     if not final_url:
         notify(ADDON_NAME, "No se pudo resolver el enlace", xbmcgui.NOTIFICATION_ERROR)
-        abort_resolved_play_silently()
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
     item = xbmcgui.ListItem(label=title or labels[idx], path=final_url)
     item.setPath(final_url)
     item.setProperty("IsPlayable", "true")
+    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+    if art:
+        item.setArt(art)
 
     if HANDLE >= 0:
         xbmcplugin.setResolvedUrl(HANDLE, True, item)
