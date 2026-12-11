@@ -98,9 +98,12 @@ def load_config():
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                cfg["manifest_url"] = str(data.get("manifest_url") or "").strip()
-                cfg["aiometadata_manifest_url"] = str(data.get("aiometadata_manifest_url") or "").strip()
-                cfg["ad_apikey"] = str(data.get("ad_apikey") or "").strip()
+                raw_pelis = data.get("manifest_url") or data.get("pelis_manifest_url") or data.get("pelis_url") or ""
+                raw_aio = data.get("aiometadata_manifest_url") or data.get("aio_manifest_url") or data.get("aio_url") or ""
+                raw_key = data.get("ad_apikey") or data.get("alldebrid_apikey") or data.get("apikey") or ""
+                cfg["manifest_url"] = str(raw_pelis).strip()
+                cfg["aiometadata_manifest_url"] = str(raw_aio).strip()
+                cfg["ad_apikey"] = str(raw_key).strip()
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", True))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
         except Exception as exc:
@@ -378,7 +381,7 @@ def save_cache_store(store):
 def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
     clean_url = str(manifest_url or "").strip()
     if not clean_url:
-        return {}
+        return {}, False
 
     store = load_cache_store()
     entry = store.get(cache_key) if isinstance(store.get(cache_key), dict) else {}
@@ -389,7 +392,7 @@ def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
         and (time.time() - float(entry.get("ts") or 0)) < MANIFEST_CACHE_TTL
         and isinstance(entry.get("manifest"), dict)
     ):
-        return entry["manifest"]
+        return entry["manifest"], True
 
     try:
         resp = requests.get(clean_url, timeout=TIMEOUT)
@@ -402,13 +405,13 @@ def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
                 "manifest": manifest_data,
             }
             save_cache_store(store)
-            return manifest_data
+            return manifest_data, True
     except Exception as exc:
         log(f"Error descargando manifest ({cache_key}) '{clean_url}': {exc}", xbmc.LOGERROR)
 
     if isinstance(entry.get("manifest"), dict):
-        return entry["manifest"]
-    return {}
+        return entry["manifest"], False
+    return {}, False
 
 
 def get_catalog_definition(manifest, media_type, catalog_id):
@@ -620,20 +623,50 @@ def list_root_catalogs(cfg, force_refresh=False):
     if HANDLE < 0:
         return
 
-    pelis_manifest = fetch_manifest(cfg["manifest_url"], cache_key="pelis", force_refresh=force_refresh)
+    sources = [("pelis", "PeLiS", cfg.get("manifest_url") or "")]
+    if cfg.get("aiometadata_manifest_url"):
+        sources.append(("aiometadata", "AIOMetadata", cfg.get("aiometadata_manifest_url") or ""))
+
+    total_sources = len(sources)
+    progress = None
+    if force_refresh:
+        try:
+            progress = xbmcgui.DialogProgress()
+            progress.create(ADDON_NAME, "Actualizando catálogos (0/{0})...".format(total_sources))
+            progress.update(0, "Descargando manifest de PeLiS... (0/{0})".format(total_sources))
+        except Exception:
+            progress = None
+
+    pelis_manifest = {}
+    pelis_ok = False
+    aio_manifest = {}
+    aio_ok = False
+
+    for idx, (s_key, s_label, s_url) in enumerate(sources):
+        if progress is not None:
+            pct = int((idx / max(total_sources, 1)) * 100)
+            progress.update(pct, "Descargando {0}... ({1}/{2})".format(s_label, idx, total_sources))
+        m_data, m_ok = fetch_manifest(s_url, cache_key=s_key, force_refresh=force_refresh)
+        if s_key == "pelis":
+            pelis_manifest, pelis_ok = m_data, m_ok
+        elif s_key == "aiometadata":
+            aio_manifest, aio_ok = m_data, m_ok
+        if progress is not None:
+            done_count = idx + 1
+            pct_done = int((done_count / max(total_sources, 1)) * 100)
+            progress.update(pct_done, "Completado {0} ({1}/{2})".format(s_label, done_count, total_sources))
+
+    if progress is not None:
+        try:
+            progress.close()
+        except Exception:
+            pass
+
     pelis_catalogs = pelis_manifest.get("catalogs") if isinstance(pelis_manifest.get("catalogs"), list) else []
     pelis_logo = str(pelis_manifest.get("logo") or "").strip()
 
-    aio_manifest = (
-        fetch_manifest(cfg["aiometadata_manifest_url"], cache_key="aiometadata", force_refresh=force_refresh)
-        if cfg["aiometadata_manifest_url"]
-        else {}
-    )
     aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
     aio_logo = str(aio_manifest.get("logo") or pelis_logo).strip()
-
-    if not pelis_catalogs and not aio_catalogs:
-        notify(ADDON_NAME, "No se encontraron catálogos en manifest.json", xbmcgui.NOTIFICATION_WARNING)
 
     for cat in pelis_catalogs:
         if isinstance(cat, dict):
@@ -681,6 +714,28 @@ def list_root_catalogs(cfg, force_refresh=False):
         li_cfg.setArt({"icon": pelis_logo, "thumb": pelis_logo})
     xbmcplugin.addDirectoryItem(HANDLE, cfg_url, li_cfg, isFolder=False)
 
+    if force_refresh:
+        valid_pelis = [c for c in pelis_catalogs if isinstance(c, dict) and str(c.get("id") or "").strip()]
+        valid_aio = [
+            c for c in aio_catalogs
+            if isinstance(c, dict)
+            and str(c.get("id") or "").strip()
+            and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
+        ]
+        total_cats = len(valid_pelis) + len(valid_aio)
+        if not cfg.get("manifest_url"):
+            notify(ADDON_NAME, "Falta URL de PeLiS en config.json", xbmcgui.NOTIFICATION_WARNING)
+        elif not pelis_ok and not aio_ok:
+            notify(ADDON_NAME, "Error descargando catálogos (0 añadidos)", xbmcgui.NOTIFICATION_ERROR)
+        else:
+            notify(
+                ADDON_NAME,
+                "{0} catálogos cargados (PeLiS: {1} · AIO: {2})".format(
+                    total_cats, len(valid_pelis), len(valid_aio)
+                ),
+                xbmcgui.NOTIFICATION_INFO,
+            )
+
     xbmcplugin.setContent(HANDLE, "files")
     close_handle(succeeded=True, cache_to_disc=not force_refresh)
 
@@ -689,7 +744,7 @@ def list_aio_groups(cfg, params):
     if HANDLE < 0:
         return
 
-    aio_manifest = fetch_manifest(cfg.get("aiometadata_manifest_url"), cache_key="aiometadata")
+    aio_manifest, _ = fetch_manifest(cfg.get("aiometadata_manifest_url"), cache_key="aiometadata")
     aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
     aio_logo = str(aio_manifest.get("logo") or "").strip()
 
@@ -738,8 +793,10 @@ def get_source_manifest_url(cfg, source):
 
 def get_source_manifest(cfg, source):
     if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
-        return fetch_manifest(cfg["aiometadata_manifest_url"], cache_key="aiometadata")
-    return fetch_manifest(cfg["manifest_url"], cache_key="pelis")
+        data, _ = fetch_manifest(cfg["aiometadata_manifest_url"], cache_key="aiometadata")
+        return data
+    data, _ = fetch_manifest(cfg["manifest_url"], cache_key="pelis")
+    return data
 
 
 def render_metas_directory(metas, default_type="movie", source="pelis"):
