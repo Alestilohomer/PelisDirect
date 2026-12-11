@@ -706,7 +706,7 @@ def list_root_catalogs(cfg, force_refresh=False):
     li_refresh = xbmcgui.ListItem(label="Actualizar catálogos (PeLiS y AIOMetadata)")
     if pelis_logo:
         li_refresh.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=False)
+    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=True)
 
     cfg_url = build_plugin_url({"action": "configure"})
     li_cfg = xbmcgui.ListItem(label="Configurar URLs (PeLiS / AIOMetadata) y API Key")
