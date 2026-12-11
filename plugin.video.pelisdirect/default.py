@@ -92,12 +92,6 @@ def abort_resolved_play_silently(poster="", background="", clearlogo=""):
             xbmcplugin.setResolvedUrl(HANDLE, False, li)
         except Exception:
             pass
-    try:
-        xbmc.sleep(150)
-        if xbmc.getCondVisibility("Window.IsVisible(okdialog)"):
-            xbmc.executebuiltin("Dialog.Close(okdialog,true)")
-    except Exception:
-        pass
 
 
 def build_plugin_url(query_params):
