@@ -46,6 +46,7 @@ DEFAULT_CONFIG = {
 INTERNAL_AIO_IDS = {"search.movie", "search.series", "calendar-videos", "aiom.similar"}
 
 _ARTWORK_CACHE_MEM = None
+_TRAKT_WATCHED_MEM = None
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -246,7 +247,7 @@ def get_trakt_access_token(cfg, notify_missing=False):
     return token
 
 
-def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True):
+def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True):
     client_id = get_effective_trakt_client_id(cfg)
     if not client_id:
         return None
@@ -256,7 +257,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
         "trakt-api-key": client_id,
     }
     if auth_required:
-        token = get_trakt_access_token(cfg, notify_missing=True)
+        token = get_trakt_access_token(cfg, notify_missing=notify_missing)
         if not token:
             return None
         headers["Authorization"] = f"Bearer {token}"
@@ -278,6 +279,96 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
     except Exception as exc:
         log(f"Error en petición Trakt {method} {path}: {exc}", xbmc.LOGERROR)
         return None
+
+
+def get_trakt_watched_sets(cfg):
+    """Consulta en memoria los IDs vistos en Trakt (películas y episodios) sin guardar caché en disco."""
+    global _TRAKT_WATCHED_MEM
+    if isinstance(_TRAKT_WATCHED_MEM, dict):
+        return _TRAKT_WATCHED_MEM
+
+    empty_sets = {"movie_imdb": set(), "movie_tmdb": set(), "episodes": set()}
+    if not get_trakt_access_token(cfg, notify_missing=False):
+        _TRAKT_WATCHED_MEM = empty_sets
+        return _TRAKT_WATCHED_MEM
+
+    movie_imdb = set()
+    movie_tmdb = set()
+    episodes_set = set()
+
+    movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False)
+    if isinstance(movies_data, list):
+        for entry in movies_data:
+            if not isinstance(entry, dict):
+                continue
+            m = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
+            ids = m.get("ids") if isinstance(m.get("ids"), dict) else {}
+            imdb = str(ids.get("imdb") or "").strip()
+            tmdb = str(ids.get("tmdb") or "").strip()
+            if imdb:
+                movie_imdb.add(imdb)
+            if tmdb:
+                movie_tmdb.add(tmdb)
+
+    shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False)
+    if isinstance(shows_data, list):
+        for entry in shows_data:
+            if not isinstance(entry, dict):
+                continue
+            sh = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+            ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
+            imdb = str(ids.get("imdb") or "").strip()
+            tmdb = str(ids.get("tmdb") or "").strip()
+            seasons = entry.get("seasons") if isinstance(entry.get("seasons"), list) else []
+            for s in seasons:
+                if not isinstance(s, dict):
+                    continue
+                s_num = int(s.get("number") or 0)
+                eps = s.get("episodes") if isinstance(s.get("episodes"), list) else []
+                for e in eps:
+                    if not isinstance(e, dict):
+                        continue
+                    e_num = int(e.get("number") or 0)
+                    if s_num > 0 and e_num > 0:
+                        if imdb:
+                            episodes_set.add(f"{imdb}:{s_num}:{e_num}")
+                        if tmdb:
+                            episodes_set.add(f"tmdb:{tmdb}:{s_num}:{e_num}")
+
+    _TRAKT_WATCHED_MEM = {
+        "movie_imdb": movie_imdb,
+        "movie_tmdb": movie_tmdb,
+        "episodes": episodes_set,
+    }
+    return _TRAKT_WATCHED_MEM
+
+
+def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
+    watched = get_trakt_watched_sets(cfg)
+    clean_mid = clean_val(media_id)
+    clean_imdb = clean_val(imdb_id)
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+
+    if clean_mid.startswith("tt"):
+        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
+    elif clean_mid.startswith("tmdb:"):
+        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+
+    if not is_series:
+        if clean_imdb and clean_imdb in watched["movie_imdb"]:
+            return True
+        if clean_tmdb and clean_tmdb in watched["movie_tmdb"]:
+            return True
+        return False
+
+    if int(season or 0) > 0 and int(episode or 0) > 0:
+        s_num = int(season)
+        e_num = int(episode)
+        if clean_imdb and f"{clean_imdb}:{s_num}:{e_num}" in watched["episodes"]:
+            return True
+        if clean_tmdb and f"tmdb:{clean_tmdb}:{s_num}:{e_num}" in watched["episodes"]:
+            return True
+    return False
 
 
 def authorize_trakt_dialog(cfg):
@@ -308,13 +399,8 @@ def authorize_trakt_dialog(cfg):
         notify(ADDON_NAME, "Respuesta inválida de Trakt", xbmcgui.NOTIFICATION_ERROR)
         return
 
-    xbmcgui.Dialog().ok(
-        "Vincular cuenta de Trakt",
-        f"Entra en: {verification_url}\n\nIntroduce este PIN:\n[B]{user_code}[/B]\n\nDespués pulsa OK para esperar la autorización.",
-    )
-
     progress = xbmcgui.DialogProgress()
-    progress.create("Autorizando Trakt", f"PIN: {user_code} · Web: {verification_url}")
+    progress.create("Autorizando Trakt", f"Web: {verification_url}\nPIN: {user_code}")
 
     deadline = time.time() + min(expires_in, 300)
     authorized = False
@@ -325,7 +411,7 @@ def authorize_trakt_dialog(cfg):
         remaining = max(0, int(deadline - time.time()))
         total_w = max(1, min(expires_in, 300))
         pct = max(0, min(100, int(((total_w - remaining) / total_w) * 100)))
-        progress.update(pct, f"Entra en {verification_url}\nPIN: {user_code} (esperando...)")
+        progress.update(pct, f"Entra en: {verification_url}\nIntroduce este PIN: [B]{user_code}[/B]")
 
         xbmc.sleep(interval * 1000)
 
@@ -431,6 +517,7 @@ def build_trakt_sync_payload(media_id="", media_type="movie", title="", season="
 
 
 def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="movie", title="", season="", episode="", silent=False):
+    global _TRAKT_WATCHED_MEM
     payload = build_trakt_sync_payload(
         media_id=media_id,
         media_type=media_type,
@@ -444,8 +531,9 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
         return False
 
     endpoint = "/sync/history" if mark_watched else "/sync/history/remove"
-    res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True)
+    res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
     if res is not None:
+        _TRAKT_WATCHED_MEM = None
         if not silent:
             label = title or media_id
             msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
@@ -480,8 +568,8 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
             xbmc.sleep(1000)
 
         if max_progress >= TRAKT_WATCH_THRESHOLD:
-            log(f"Reproducción alcanzó {max_progress*100:.1f}% (>=90%). Marcando en Trakt: {title or media_id}")
-            send_trakt_watched_state(
+            log(f"Reproducción alcanzó {max_progress*100:.1f}% (>=90%). Marcando en Trakt silenciosamente: {title or media_id}")
+            ok = send_trakt_watched_state(
                 cfg,
                 mark_watched=True,
                 media_id=media_id,
@@ -489,8 +577,13 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                 title=title,
                 season=season,
                 episode=episode,
-                silent=False,
+                silent=True,
             )
+            if ok:
+                try:
+                    xbmc.executebuiltin("Container.Refresh")
+                except Exception:
+                    pass
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -920,7 +1013,7 @@ def extract_duration_seconds(meta_obj):
     return 0
 
 
-def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", clearlogo_url=""):
+def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", clearlogo_url="", is_watched=False):
     if not isinstance(meta_obj, dict):
         return
 
@@ -955,6 +1048,8 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         info_tag.setGenres(clean_genres)
     if duration_sec > 0:
         info_tag.setDuration(duration_sec)
+    if is_watched:
+        info_tag.setPlaycount(1)
     info_tag.setMediaType(default_mediatype)
 
     tmdb_id = extract_tmdb_id(meta_obj)
@@ -1128,7 +1223,6 @@ def list_root_catalogs(cfg, force_refresh=False):
             li_more.setArt({"icon": aio_logo, "thumb": aio_logo, "fanart": aio_logo})
         xbmcplugin.addDirectoryItem(HANDLE, more_url, li_more, isFolder=True)
 
-    # Apartados de Trakt
     trakt_progress_url = build_plugin_url({"action": "trakt_progress"})
     li_tp = xbmcgui.ListItem(label="Trakt · Series en progreso")
     if pelis_logo:
@@ -1304,7 +1398,7 @@ def list_trakt_progress(cfg):
             "imdbRating": tmdb_info.get("rating") or "",
         })
 
-    render_metas_directory(metas, default_type="series", source="pelis")
+    render_metas_directory(cfg, metas, default_type="series", source="pelis")
     xbmcplugin.setContent(HANDLE, "tvshows")
     close_handle(succeeded=True, cache_to_disc=False)
 
@@ -1350,7 +1444,7 @@ def list_trakt_watchlist(cfg, params):
             "imdbRating": tmdb_info.get("rating") or "",
         })
 
-    render_metas_directory(metas, default_type="series" if is_series else "movie", source="pelis")
+    render_metas_directory(cfg, metas, default_type="series" if is_series else "movie", source="pelis")
     xbmcplugin.setContent(HANDLE, "tvshows" if is_series else "movies")
     close_handle(succeeded=True, cache_to_disc=False)
 
@@ -1426,7 +1520,7 @@ def list_trakt_user_lists(cfg, params):
             "imdbRating": tmdb_info.get("rating") or "",
         })
 
-    render_metas_directory(metas, default_type="movie", source="pelis")
+    render_metas_directory(cfg, metas, default_type="movie", source="pelis")
     xbmcplugin.setContent(HANDLE, "movies")
     close_handle(succeeded=True, cache_to_disc=False)
 
@@ -1445,7 +1539,7 @@ def get_source_manifest(cfg, source):
     return data
 
 
-def render_metas_directory(metas, default_type="movie", source="pelis"):
+def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
     logos_by_idx = enrich_metas_with_clearlogos(metas, default_type=default_type)
     count = 0
 
@@ -1462,12 +1556,19 @@ def render_metas_directory(metas, default_type="movie", source="pelis"):
         poster_url = str(meta.get("poster") or "").strip()
         bg_url = str(meta.get("background") or meta.get("fanart") or "").strip()
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
+        tmdb_id = extract_tmdb_id(meta)
+        imdb_id = str(meta.get("imdb_id") or "").strip()
+        watched_flag = False
+        if not is_series:
+            watched_flag = is_item_watched_in_trakt(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, is_series=False)
+
         li = xbmcgui.ListItem(label=title)
         apply_meta_artwork_and_info(
             li,
             meta,
             default_mediatype="tvshow" if is_series else "movie",
             clearlogo_url=clearlogo_url,
+            is_watched=watched_flag,
         )
 
         if is_series:
@@ -1560,7 +1661,7 @@ def list_catalog_items(cfg, params):
         xbmcplugin.addDirectoryItem(HANDLE, filter_url, li_filter, isFolder=True)
 
     metas = payload.get("metas") if isinstance(payload.get("metas"), list) else []
-    rendered_count = render_metas_directory(metas, default_type=media_type, source=source)
+    rendered_count = render_metas_directory(cfg, metas, default_type=media_type, source=source)
 
     page_size = int(cat_def.get("pageSize") or 50)
     current_skip = int(skip_str) if skip_str.isdigit() else 0
@@ -1610,7 +1711,7 @@ def search_catalogs(cfg, params):
                 log(f"Error buscando en AIOMetadata ({m_type}): {exc}", xbmc.LOGWARNING)
 
         if combined_metas:
-            render_metas_directory(combined_metas, default_type="movie", source="aiometadata")
+            render_metas_directory(cfg, combined_metas, default_type="movie", source="aiometadata")
             xbmcplugin.setContent(HANDLE, "movies")
             close_handle(succeeded=True, cache_to_disc=False)
             return
@@ -1649,7 +1750,7 @@ def search_catalogs(cfg, params):
         close_handle(succeeded=False)
         return
 
-    render_metas_directory(combined_metas, default_type="movie", source="pelis")
+    render_metas_directory(cfg, combined_metas, default_type="movie", source="pelis")
     xbmcplugin.setContent(HANDLE, "movies")
     close_handle(succeeded=True, cache_to_disc=False)
 
@@ -1802,6 +1903,8 @@ def list_season_episodes(cfg, params):
     background = background or str(meta.get("background") or "").strip()
     clearlogo = clearlogo or str(meta.get("logo") or meta.get("clearlogo") or "").strip()
     resolved_base_id = pelis_base_id or extract_pelis_compatible_id(meta, fallback_id=series_id)
+    tmdb_id = extract_tmdb_id(meta)
+    imdb_id = str(meta.get("imdb_id") or "").strip()
 
     episodes = [
         v for v in videos
@@ -1821,6 +1924,15 @@ def list_season_episodes(cfg, params):
         overview = str(ep.get("overview") or "").strip()
         thumb = str(ep.get("thumbnail") or poster or background).strip()
         duration_sec = extract_duration_seconds(ep)
+        ep_watched = is_item_watched_in_trakt(
+            cfg,
+            media_id=resolved_base_id or series_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            is_series=True,
+            season=target_season,
+            episode=ep_num,
+        )
 
         display_label = f"{target_season}x{ep_num:02d} - {raw_title}" if ep_num > 0 else raw_title
         full_title = f"{series_title} ({display_label})"
@@ -1837,6 +1949,8 @@ def list_season_episodes(cfg, params):
             info_tag.setPlot(overview)
         if duration_sec > 0:
             info_tag.setDuration(duration_sec)
+        if ep_watched:
+            info_tag.setPlaycount(1)
         info_tag.setMediaType("episode")
 
         add_trakt_context_menu(
@@ -2353,7 +2467,7 @@ def main():
     elif action == "trakt_lists":
         list_trakt_user_lists(cfg, params)
     elif action == "trakt_set_watched":
-        send_trakt_watched_state(
+        ok = send_trakt_watched_state(
             cfg,
             mark_watched=(str(params.get("watched") or "1") == "1"),
             media_id=clean_val(params.get("media_id")),
@@ -2363,6 +2477,11 @@ def main():
             episode=clean_val(params.get("episode")),
             silent=False,
         )
+        if ok:
+            try:
+                xbmc.executebuiltin("Container.Refresh")
+            except Exception:
+                pass
         close_handle(succeeded=False)
     elif action == "aio_groups":
         list_aio_groups(cfg, params)
