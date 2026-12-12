@@ -22,6 +22,7 @@ MANIFEST_CACHE_TTL = 3600
 ARTWORK_CACHE_TTL = 86400 * 7
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
+DEFAULT_TRAKT_CLIENT_ID = "GpkelFtGwC1LNyBZuQY6egILzJQg4h3uTdOKuubNOn4"
 
 TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
 
@@ -167,6 +168,11 @@ def save_config(cfg):
         return False
 
 
+def get_effective_trakt_client_id(cfg):
+    custom_id = str(cfg.get("trakt_client_id") or "").strip()
+    return custom_id or DEFAULT_TRAKT_CLIENT_ID
+
+
 def load_trakt_auth():
     if os.path.exists(TRAKT_AUTH_PATH):
         try:
@@ -190,54 +196,34 @@ def save_trakt_auth(auth_data):
         return False
 
 
-def ensure_trakt_credentials(cfg):
-    client_id = str(cfg.get("trakt_client_id") or "").strip()
-    client_secret = str(cfg.get("trakt_client_secret") or "").strip()
-    if client_id and client_secret:
-        return cfg
-
-    dialog = xbmcgui.Dialog()
-    if not client_id:
-        entered_id = dialog.input("Trakt Client ID", defaultt=client_id, type=xbmcgui.INPUT_ALPHANUM)
-        if entered_id is False or not str(entered_id).strip():
-            return None
-        cfg["trakt_client_id"] = str(entered_id).strip()
-
-    if not client_secret:
-        entered_sec = dialog.input("Trakt Client Secret", defaultt=client_secret, type=xbmcgui.INPUT_ALPHANUM)
-        if entered_sec is False or not str(entered_sec).strip():
-            return None
-        cfg["trakt_client_secret"] = str(entered_sec).strip()
-
-    save_config(cfg)
-    return cfg
-
-
 def refresh_trakt_token_if_needed(cfg, auth):
     token = str(auth.get("access_token") or "").strip()
     refresh_token = str(auth.get("refresh_token") or "").strip()
     created_at = float(auth.get("created_at") or 0)
     expires_in = float(auth.get("expires_in") or 0)
-    client_id = str(cfg.get("trakt_client_id") or "").strip()
+    client_id = get_effective_trakt_client_id(cfg)
     client_secret = str(cfg.get("trakt_client_secret") or "").strip()
 
     if not token:
         return ""
     if expires_in <= 0 or (time.time() - created_at) < (expires_in - 86400):
         return token
-    if not refresh_token or not client_id or not client_secret:
+    if not refresh_token or not client_id:
         return token
+
+    body = {
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+        "grant_type": "refresh_token",
+    }
+    if client_secret:
+        body["client_secret"] = client_secret
 
     try:
         resp = requests.post(
             f"{TRAKT_API_URL}/oauth/token",
-            json={
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
-                "grant_type": "refresh_token",
-            },
+            json=body,
             headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id},
             timeout=15,
         )
@@ -261,7 +247,7 @@ def get_trakt_access_token(cfg, notify_missing=False):
 
 
 def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True):
-    client_id = str(cfg.get("trakt_client_id") or "").strip()
+    client_id = get_effective_trakt_client_id(cfg)
     if not client_id:
         return None
     headers = {
@@ -295,12 +281,8 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
 
 
 def authorize_trakt_dialog(cfg):
-    cfg = ensure_trakt_credentials(cfg)
-    if not cfg:
-        return
-
-    client_id = cfg["trakt_client_id"]
-    client_secret = cfg["trakt_client_secret"]
+    client_id = get_effective_trakt_client_id(cfg)
+    client_secret = str(cfg.get("trakt_client_secret") or "").strip()
 
     try:
         resp = requests.post(
@@ -347,14 +329,17 @@ def authorize_trakt_dialog(cfg):
 
         xbmc.sleep(interval * 1000)
 
+        token_body = {
+            "code": device_code,
+            "client_id": client_id,
+        }
+        if client_secret:
+            token_body["client_secret"] = client_secret
+
         try:
             tok_resp = requests.post(
                 f"{TRAKT_API_URL}/oauth/device/token",
-                json={
-                    "code": device_code,
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                },
+                json=token_body,
                 headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id},
                 timeout=15,
             )
@@ -700,22 +685,6 @@ def configure_dialog(prompt_if_missing=False):
     if new_key is False:
         new_key = cfg["ad_apikey"]
 
-    new_trakt_id = dialog.input(
-        "Trakt Client ID (opcional)",
-        defaultt=cfg["trakt_client_id"],
-        type=xbmcgui.INPUT_ALPHANUM,
-    )
-    if new_trakt_id is False:
-        new_trakt_id = cfg["trakt_client_id"]
-
-    new_trakt_sec = dialog.input(
-        "Trakt Client Secret (opcional)",
-        defaultt=cfg["trakt_client_secret"],
-        type=xbmcgui.INPUT_ALPHANUM,
-    )
-    if new_trakt_sec is False:
-        new_trakt_sec = cfg["trakt_client_secret"]
-
     resolve_choice = dialog.yesno(
         "AllDebrid",
         "¿Resolver enlaces externos con AllDebrid si no son de PeLiS?",
@@ -733,8 +702,6 @@ def configure_dialog(prompt_if_missing=False):
     cfg["manifest_url"] = str(new_pelis_url).strip()
     cfg["aiometadata_manifest_url"] = str(new_aio_url).strip()
     cfg["ad_apikey"] = str(new_key).strip()
-    cfg["trakt_client_id"] = str(new_trakt_id).strip()
-    cfg["trakt_client_secret"] = str(new_trakt_sec).strip()
     cfg["resolve_unrestricted"] = bool(resolve_choice)
     cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
 
