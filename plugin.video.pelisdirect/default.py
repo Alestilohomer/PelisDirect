@@ -58,6 +58,7 @@ REBORN_ROOT_IDS = {
 
 _ARTWORK_CACHE_MEM = None
 _TRAKT_WATCHED_MEM = None
+_TRAKT_PLAYBACK_MEM = None
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -385,6 +386,142 @@ def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", is_series
     return False
 
 
+def get_trakt_playback_map(cfg):
+    """Consulta en memoria los elementos en progreso en Trakt (/sync/playback)."""
+    global _TRAKT_PLAYBACK_MEM
+    if isinstance(_TRAKT_PLAYBACK_MEM, dict):
+        return _TRAKT_PLAYBACK_MEM
+
+    pb_map = {}
+    if not get_trakt_access_token(cfg, notify_missing=False):
+        _TRAKT_PLAYBACK_MEM = pb_map
+        return _TRAKT_PLAYBACK_MEM
+
+    data = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False)
+    if isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            pct = float(entry.get("progress") or 0.0)
+            pb_id = entry.get("id")
+            if pct <= 0.0 or pct >= 99.0:
+                continue
+            itype = str(entry.get("type") or "movie").strip().lower()
+            if itype == "episode":
+                show = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+                ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
+                ids = show.get("ids") if isinstance(show.get("ids"), dict) else {}
+                s_num = int(ep.get("season") or 0)
+                e_num = int(ep.get("number") or 0)
+                if s_num > 0 and e_num > 0:
+                    imdb = str(ids.get("imdb") or "").strip()
+                    tmdb = str(ids.get("tmdb") or "").strip()
+                    rec = {"progress": pct, "playback_id": pb_id}
+                    if imdb:
+                        pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
+                    if tmdb:
+                        pb_map[f"tmdb:{tmdb}:{s_num}:{e_num}"] = rec
+            else:
+                movie = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
+                ids = movie.get("ids") if isinstance(movie.get("ids"), dict) else {}
+                imdb = str(ids.get("imdb") or "").strip()
+                tmdb = str(ids.get("tmdb") or "").strip()
+                rec = {"progress": pct, "playback_id": pb_id}
+                if imdb:
+                    pb_map[imdb] = rec
+                if tmdb:
+                    pb_map[f"tmdb:{tmdb}"] = rec
+
+    _TRAKT_PLAYBACK_MEM = pb_map
+    return _TRAKT_PLAYBACK_MEM
+
+
+def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, duration_sec=0):
+    pb_map = get_trakt_playback_map(cfg)
+    clean_mid = clean_val(media_id)
+    clean_imdb = clean_val(imdb_id)
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+
+    if clean_mid.startswith("tt"):
+        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
+    elif clean_mid.startswith("tmdb:"):
+        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+
+    keys = []
+    if is_series and int(season or 0) > 0 and int(episode or 0) > 0:
+        s_num = int(season)
+        e_num = int(episode)
+        if clean_imdb:
+            keys.append(f"{clean_imdb}:{s_num}:{e_num}")
+        if clean_tmdb:
+            keys.append(f"tmdb:{clean_tmdb}:{s_num}:{e_num}")
+    else:
+        if clean_imdb:
+            keys.append(clean_imdb)
+        if clean_tmdb:
+            keys.append(f"tmdb:{clean_tmdb}")
+
+    for k in keys:
+        rec = pb_map.get(k)
+        if isinstance(rec, dict):
+            pct = float(rec.get("progress") or 0.0)
+            if 0.5 <= pct < 90.0:
+                eff_total = float(duration_sec or 5400)
+                resume_sec = (pct / 100.0) * eff_total
+                return {
+                    "progress": pct,
+                    "resume_sec": resume_sec,
+                    "total_sec": eff_total,
+                    "playback_id": rec.get("playback_id"),
+                }
+    return None
+
+
+def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
+    global _TRAKT_PLAYBACK_MEM
+    info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
+    ids = info["ids"]
+    if not ids:
+        return False
+
+    clamped = max(1.0, min(89.9, round(float(progress_pct), 2)))
+    if info["is_series"]:
+        if info["season"] <= 0 or info["episode"] <= 0:
+            return False
+        body = {
+            "show": {"ids": ids},
+            "episode": {"season": info["season"], "number": info["episode"]},
+            "progress": clamped,
+        }
+    else:
+        body = {
+            "movie": {"ids": ids},
+            "progress": clamped,
+        }
+
+    res = trakt_request("POST", "/sync/playback", cfg, payload=body, auth_required=True, notify_missing=False)
+    if res is not None:
+        _TRAKT_PLAYBACK_MEM = None
+        return True
+    return False
+
+
+def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
+    global _TRAKT_PLAYBACK_MEM
+    rec = get_trakt_resume_info(
+        cfg,
+        media_id=media_id,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        is_series=is_series,
+        season=season,
+        episode=episode,
+    )
+    if rec and rec.get("playback_id"):
+        trakt_request("DELETE", f"/sync/playback/{rec['playback_id']}", cfg, auth_required=True, notify_missing=False)
+        _TRAKT_PLAYBACK_MEM = None
+
+
 def authorize_trakt_dialog(cfg):
     client_id = get_effective_trakt_client_id(cfg)
     client_secret = str(cfg.get("trakt_client_secret") or "").strip()
@@ -548,6 +685,14 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
     if res is not None:
         _TRAKT_WATCHED_MEM = None
+        if mark_watched:
+            clear_trakt_playback_if_present(
+                cfg,
+                media_id=media_id,
+                is_series=(str(media_type or "").lower() in ("series", "tv", "show")),
+                season=season,
+                episode=episode,
+            )
         if not silent:
             label = title or media_id
             msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
@@ -556,12 +701,14 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     return False
 
 
-def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode=""):
+def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
-        xbmc.sleep(3000)
+        xbmc.sleep(2500)
         player = xbmc.Player()
-        max_progress = 0.0
         saw_playback = False
+        seeked_done = float(resume_start_sec or 0.0) <= 5.0
+        last_progress = 0.0
+        max_progress = 0.0
 
         for _ in range(14400):
             if not player.isPlayingVideo():
@@ -572,9 +719,17 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
             saw_playback = True
             try:
                 total_time = float(player.getTotalTime() or 0.0)
+                if not seeked_done and total_time > 30.0 and float(resume_start_sec or 0.0) > 5.0:
+                    target_seek = min(float(resume_start_sec), max(0.0, total_time - 15.0))
+                    if target_seek > 5.0:
+                        xbmc.sleep(800)
+                        player.seekTime(target_seek)
+                    seeked_done = True
+
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
+                    last_progress = ratio
                     if ratio > max_progress:
                         max_progress = ratio
             except Exception:
@@ -594,6 +749,23 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                 silent=True,
             )
             if ok:
+                try:
+                    xbmc.executebuiltin("Container.Refresh")
+                except Exception:
+                    pass
+        elif last_progress >= 0.01:
+            pct = last_progress * 100.0
+            log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
+            ok_pb = send_trakt_playback_progress(
+                cfg,
+                progress_pct=pct,
+                media_id=media_id,
+                media_type=media_type,
+                title=title,
+                season=season,
+                episode=episode,
+            )
+            if ok_pb:
                 try:
                     xbmc.executebuiltin("Container.Refresh")
                 except Exception:
@@ -1043,7 +1215,14 @@ def extract_duration_seconds(meta_obj):
     return 0
 
 
-def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", clearlogo_url="", is_watched=False):
+def apply_meta_artwork_and_info(
+    list_item,
+    meta_obj,
+    default_mediatype="movie",
+    clearlogo_url="",
+    is_watched=False,
+    resume_info=None,
+):
     if not isinstance(meta_obj, dict):
         return
 
@@ -1080,6 +1259,20 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         info_tag.setDuration(duration_sec)
     if is_watched:
         info_tag.setPlaycount(1)
+    elif isinstance(resume_info, dict) and float(resume_info.get("progress") or 0.0) > 0.0:
+        pct = float(resume_info["progress"])
+        res_sec = float(resume_info.get("resume_sec") or 0.0)
+        tot_sec = float(duration_sec or resume_info.get("total_sec") or 5400.0)
+        if tot_sec > 0 and res_sec <= 0.0:
+            res_sec = (pct / 100.0) * tot_sec
+        try:
+            info_tag.setResumePoint(res_sec, tot_sec)
+        except Exception:
+            pass
+        try:
+            info_tag.setProgressPercentage(pct)
+        except Exception:
+            pass
     info_tag.setMediaType(default_mediatype)
 
     tmdb_id = extract_tmdb_id(meta_obj)
@@ -1648,9 +1841,21 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
         tmdb_id = extract_tmdb_id(meta)
         imdb_id = str(meta.get("imdb_id") or "").strip()
+        duration_sec = extract_duration_seconds(meta)
+
         watched_flag = False
+        resume_info = None
         if not is_series:
             watched_flag = is_item_watched_in_trakt(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, is_series=False)
+            if not watched_flag:
+                resume_info = get_trakt_resume_info(
+                    cfg,
+                    media_id=item_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    is_series=False,
+                    duration_sec=duration_sec,
+                )
 
         li = xbmcgui.ListItem(label=title)
         apply_meta_artwork_and_info(
@@ -1659,6 +1864,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
             default_mediatype="tvshow" if is_series else "movie",
             clearlogo_url=clearlogo_url,
             is_watched=watched_flag,
+            resume_info=resume_info,
         )
 
         if is_series:
@@ -2044,6 +2250,18 @@ def list_season_episodes(cfg, params):
             season=target_season,
             episode=ep_num,
         )
+        ep_resume = None
+        if not ep_watched:
+            ep_resume = get_trakt_resume_info(
+                cfg,
+                media_id=resolved_base_id or series_id,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
+                is_series=True,
+                season=target_season,
+                episode=ep_num,
+                duration_sec=duration_sec,
+            )
 
         display_label = f"{target_season}x{ep_num:02d} - {raw_title}" if ep_num > 0 else raw_title
         full_title = f"{series_title} ({display_label})"
@@ -2062,6 +2280,18 @@ def list_season_episodes(cfg, params):
             info_tag.setDuration(duration_sec)
         if ep_watched:
             info_tag.setPlaycount(1)
+        elif isinstance(ep_resume, dict) and float(ep_resume.get("progress") or 0.0) > 0.0:
+            pct = float(ep_resume["progress"])
+            res_sec = float(ep_resume.get("resume_sec") or 0.0)
+            tot_sec = float(duration_sec or ep_resume.get("total_sec") or 2700.0)
+            try:
+                info_tag.setResumePoint(res_sec, tot_sec)
+            except Exception:
+                pass
+            try:
+                info_tag.setProgressPercentage(pct)
+            except Exception:
+                pass
         info_tag.setMediaType("episode")
 
         add_trakt_context_menu(
@@ -2534,6 +2764,31 @@ def play_media(cfg, params):
         abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
+    resume_start_sec = 0.0
+    if get_trakt_access_token(cfg, notify_missing=False):
+        res_info = get_trakt_resume_info(
+            cfg,
+            media_id=media_id,
+            is_series=(media_type == "series"),
+            season=season,
+            episode=episode,
+        )
+        if isinstance(res_info, dict) and float(res_info.get("progress") or 0.0) > 0.0:
+            pct_val = float(res_info["progress"])
+            mins_est = max(1, int(round((pct_val / 100.0) * (90.0 if media_type == "movie" else 45.0))))
+            choice = xbmcgui.Dialog().select(
+                title or "Reanudar reproducción",
+                [
+                    f"Reanudar desde aprox. min {mins_est} ({pct_val:.0f}% en Trakt)",
+                    "Empezar desde el principio",
+                ],
+            )
+            if choice < 0:
+                abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+                return
+            if choice == 0:
+                resume_start_sec = float(res_info.get("resume_sec") or 0.0)
+
     endpoints = []
     if manifest_url:
         endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P"))
@@ -2591,6 +2846,7 @@ def play_media(cfg, params):
             title=series_title or title,
             season=season,
             episode=episode,
+            resume_start_sec=resume_start_sec,
         )
 
     if HANDLE >= 0:
