@@ -2364,6 +2364,9 @@ def format_stream_label(stream_obj):
     if not isinstance(stream_obj, dict):
         return "Enlace"
 
+    provider_code = str(stream_obj.get("_provider") or "").strip().upper()
+    prefix = f"[{provider_code}] " if provider_code in ("P", "R") else ""
+
     raw_name = clean_line(stream_obj.get("name") or "")
     raw_desc = clean_line(stream_obj.get("description") or "")
     hints = stream_obj.get("behaviorHints") if isinstance(stream_obj.get("behaviorHints"), dict) else {}
@@ -2393,7 +2396,7 @@ def format_stream_label(stream_obj):
     if audio_str:
         parts.append(audio_str)
 
-    return " | ".join(parts)
+    return f"{prefix}{' | '.join(parts)}"
 
 
 def follow_pelis_play_url(play_url):
@@ -2456,14 +2459,21 @@ def resolve_stream_target(stream_obj, apikey, resolve_enabled):
     return direct_url
 
 
-def fetch_streams_from_endpoint(endpoint_url, provider_label):
+def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code=""):
     log(f"Consultando stream endpoint de {provider_label}: {endpoint_url}")
     try:
         resp = requests.get(endpoint_url, timeout=TIMEOUT)
         resp.raise_for_status()
         payload = resp.json()
         streams = payload.get("streams") if isinstance(payload, dict) and isinstance(payload.get("streams"), list) else []
-        return [s for s in streams if isinstance(s, dict)]
+        tagged = []
+        for s in streams:
+            if isinstance(s, dict):
+                item = dict(s)
+                if provider_code:
+                    item["_provider"] = provider_code
+                tagged.append(item)
+        return tagged
     except Exception as exc:
         log(f"Error consultando {provider_label} '{endpoint_url}': {exc}", xbmc.LOGWARNING)
         return []
@@ -2526,17 +2536,20 @@ def play_media(cfg, params):
 
     endpoints = []
     if manifest_url:
-        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS"))
+        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P"))
     if reborn_url:
         reborn_id = direct_media_id if direct_media_id.startswith("reborn:") else media_id
-        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn"))
+        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn", "R"))
 
     raw_streams = []
     if len(endpoints) == 1:
-        raw_streams = fetch_streams_from_endpoint(endpoints[0][0], endpoints[0][1])
+        raw_streams = fetch_streams_from_endpoint(endpoints[0][0], endpoints[0][1], provider_code=endpoints[0][2])
     elif len(endpoints) > 1:
         with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
-            futures = [pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl) for ep_url, ep_lbl in endpoints]
+            futures = [
+                pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl, ep_code)
+                for ep_url, ep_lbl, ep_code in endpoints
+            ]
             for fut in as_completed(futures):
                 try:
                     raw_streams.extend(fut.result() or [])
