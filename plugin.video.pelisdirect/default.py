@@ -81,7 +81,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
+def trigger_kodi_widgets_refresh(delay_ms=200, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -96,14 +96,8 @@ def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
             xbmc.executebuiltin("Container.Refresh")
         except Exception:
             pass
-        if reload_skin:
-            try:
-                xbmc.sleep(250)
-                xbmc.executebuiltin("ReloadSkin()")
-            except Exception:
-                pass
 
-    if delay_ms > 0 or reload_skin:
+    if delay_ms > 0:
         threading.Thread(target=_do_refresh, daemon=True).start()
     else:
         _do_refresh()
@@ -350,7 +344,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
             headers=headers,
             params=params,
             json=payload,
-            timeout=6,
+            timeout=5,
         )
         resp.raise_for_status()
         if resp.text:
@@ -749,6 +743,8 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     if not silent:
         notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
     return False
+
+
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
         xbmc.sleep(2500)
@@ -3725,7 +3721,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=True)
+            trigger_kodi_widgets_refresh(delay_ms=200, reload_skin=False)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
