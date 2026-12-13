@@ -82,7 +82,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False):
+def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -353,7 +353,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
             headers=headers,
             params=params,
             json=payload,
-            timeout=TIMEOUT,
+            timeout=6,
         )
         resp.raise_for_status()
         if resp.text:
@@ -576,18 +576,7 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
 
 def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
     global _TRAKT_PLAYBACK_MEM
-    rec = get_trakt_resume_info(
-        cfg,
-        media_id=media_id,
-        imdb_id=imdb_id,
-        tmdb_id=tmdb_id,
-        is_series=is_series,
-        season=season,
-        episode=episode,
-    )
-    if rec and rec.get("playback_id"):
-        trakt_request("DELETE", f"/sync/playback/{rec['playback_id']}", cfg, auth_required=True, notify_missing=False)
-        _TRAKT_PLAYBACK_MEM = None
+    _TRAKT_PLAYBACK_MEM = None
 
 
 def authorize_trakt_dialog(cfg):
@@ -754,14 +743,6 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     if res is not None:
         _TRAKT_WATCHED_MEM = None
         _TRAKT_PLAYBACK_MEM = None
-        if mark_watched:
-            clear_trakt_playback_if_present(
-                cfg,
-                media_id=media_id,
-                is_series=(str(media_type or "").lower() in ("series", "tv", "show")),
-                season=season,
-                episode=episode,
-            )
         if not silent:
             label = title or media_id
             msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
@@ -3749,7 +3730,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False)
+            trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
