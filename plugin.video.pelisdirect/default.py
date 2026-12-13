@@ -1,4 +1,5 @@
 import ast
+from datetime import datetime
 import json
 import os
 import re
@@ -168,6 +169,20 @@ def parse_int_safe(val, default=-1):
     if m:
         return int(m.group(1))
     return default
+
+
+def is_aired_date(date_str):
+    ds = str(date_str or "").strip()
+    if not ds:
+        return True
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", ds[:10])
+    if not m:
+        return True
+    try:
+        ep_date = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+        return ep_date <= datetime.now().date()
+    except Exception:
+        return True
 
 
 def load_config():
@@ -943,7 +958,7 @@ def _pick_best_clearlogo_path(logos):
 
 
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
-    """Obtiene y cachea desde TMDb en una sola petición: title_es, clearlogo, poster, background, rating, year, runtime_sec y genres."""
+    """Obtiene y cachea desde TMDb en una sola petición: title_es, clearlogo, poster, background, rating, year, runtime_sec, genres y seasons_meta."""
     clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
     resolved_from_imdb = False
     if not clean_id and imdb_id:
@@ -980,6 +995,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
             "year": int(entry.get("year") or 0),
             "runtime_sec": int(entry.get("runtime_sec") or 0),
             "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
+            "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
         }, resolved_from_imdb
 
     title_es = str(entry.get("title_es") or "").strip()
@@ -990,6 +1006,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     year_val = int(entry.get("year") or 0)
     runtime_sec = int(entry.get("runtime_sec") or 0)
     genres_list = entry.get("genres") if isinstance(entry.get("genres"), list) else []
+    seasons_meta = entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}
     dirty = resolved_from_imdb
 
     try:
@@ -1039,6 +1056,32 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
             if parsed_genres:
                 genres_list = parsed_genres
 
+            if is_series and isinstance(d_json.get("seasons"), list):
+                parsed_seasons = {}
+                for s_obj in d_json["seasons"]:
+                    if not isinstance(s_obj, dict):
+                        continue
+                    sn = parse_int_safe(s_obj.get("season_number"), default=-1)
+                    if sn < 0:
+                        continue
+                    air_d = str(s_obj.get("air_date") or "").strip()
+                    if air_d and not is_aired_date(air_d):
+                        continue
+                    ep_cnt = parse_int_safe(s_obj.get("episode_count"), default=0)
+                    s_rate = 0.0
+                    try:
+                        s_rate = round(float(s_obj.get("vote_average") or 0.0), 1)
+                    except Exception:
+                        s_rate = 0.0
+                    parsed_seasons[str(sn)] = {
+                        "air_date": air_d,
+                        "episode_count": ep_cnt,
+                        "rating": s_rate,
+                        "poster": f"https://image.tmdb.org/t/p/w500{s_obj['poster_path']}" if s_obj.get("poster_path") else poster_url,
+                    }
+                if parsed_seasons:
+                    seasons_meta = parsed_seasons
+
             mins = 0
             if is_series:
                 ep_rt = d_json.get("episode_run_time")
@@ -1068,6 +1111,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
         "year": year_val,
         "runtime_sec": runtime_sec,
         "genres": genres_list,
+        "seasons_meta": seasons_meta,
     }
 
     if dirty:
@@ -2489,7 +2533,8 @@ def _fetch_tmdb_tv_videos(tmdb_num):
             if not isinstance(s, dict):
                 continue
             sn = parse_int_safe(s.get("season_number"), default=-1)
-            if sn >= 0:
+            air_d = str(s.get("air_date") or "").strip()
+            if sn >= 0 and (not air_d or is_aired_date(air_d)):
                 s_nums.append(sn)
 
         def _fetch_season(sn):
@@ -2506,7 +2551,13 @@ def _fetch_tmdb_tv_videos(tmdb_num):
                         if not isinstance(e, dict):
                             continue
                         en = parse_int_safe(e.get("episode_number"), default=0)
-                        if en > 0:
+                        air_e = str(e.get("air_date") or "").strip()
+                        if en > 0 and (not air_e or is_aired_date(air_e)):
+                            ep_rate = 0.0
+                            try:
+                                ep_rate = round(float(e.get("vote_average") or 0.0), 1)
+                            except Exception:
+                                ep_rate = 0.0
                             out_eps.append({
                                 "season": sn,
                                 "episode": en,
@@ -2514,6 +2565,8 @@ def _fetch_tmdb_tv_videos(tmdb_num):
                                 "overview": e.get("overview") or "",
                                 "thumbnail": f"https://image.tmdb.org/t/p/w500{e['still_path']}" if e.get("still_path") else "",
                                 "runtime": e.get("runtime") or "",
+                                "released": air_e,
+                                "rating": ep_rate,
                             })
             except Exception:
                 pass
@@ -2526,6 +2579,33 @@ def _fetch_tmdb_tv_videos(tmdb_num):
     except Exception as exc:
         log(f"Error obteniendo episodios de TMDb TV {clean_t}: {exc}", xbmc.LOGWARNING)
     return videos
+
+
+def _merge_provider_and_tmdb_videos(provider_videos, tmdb_videos):
+    merged_by_key = {}
+    for tv in (tmdb_videos or []):
+        if not isinstance(tv, dict):
+            continue
+        sn = parse_int_safe(tv.get("season"), default=-1)
+        en = parse_int_safe(tv.get("episode"), default=0)
+        if sn >= 0 and en > 0:
+            merged_by_key[(sn, en)] = dict(tv)
+
+    for pv in (provider_videos or []):
+        if not isinstance(pv, dict):
+            continue
+        sn = parse_int_safe(pv.get("season"), default=-1)
+        en = parse_int_safe(pv.get("episode"), default=0)
+        if sn < 0:
+            continue
+        key = (sn, en)
+        base = dict(merged_by_key.get(key) or {})
+        for k, v in pv.items():
+            if v not in (None, ""):
+                base[k] = v
+        merged_by_key[key] = base
+
+    return list(merged_by_key.values())
 
 
 def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series_title=""):
@@ -2567,6 +2647,9 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
                     urls_to_try.append(u)
 
     fallback_meta = {}
+    best_provider_meta = {}
+    best_count = 0
+
     for meta_url in urls_to_try:
         log(f"Consultando meta de serie: {meta_url}")
         try:
@@ -2577,18 +2660,23 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
                 meta_obj = data["meta"]
                 if not fallback_meta:
                     fallback_meta = meta_obj
-                if isinstance(meta_obj.get("videos"), list) and meta_obj["videos"]:
-                    return meta_obj
+                vids = meta_obj.get("videos") if isinstance(meta_obj.get("videos"), list) else []
+                if len(vids) > best_count:
+                    best_count = len(vids)
+                    best_provider_meta = meta_obj
         except Exception as exc:
             log(f"Error consultando meta de serie '{meta_url}': {exc}", xbmc.LOGWARNING)
 
+    base_meta = best_provider_meta or fallback_meta
+    prov_videos = base_meta.get("videos") if isinstance(base_meta.get("videos"), list) else []
+
     tmdb_num = (
-        extract_tmdb_id(fallback_meta)
+        extract_tmdb_id(base_meta)
         or (bridged_id.split(":", 1)[1] if bridged_id.startswith("tmdb:") else "")
         or (clean_sid.split(":", 1)[1] if clean_sid.startswith("tmdb:") else "")
     )
     imdb_id = (
-        extract_imdb_id(fallback_meta)
+        extract_imdb_id(base_meta)
         or (bridged_id.split(":", 1)[0] if bridged_id.startswith("tt") else "")
         or (clean_sid.split(":", 1)[0] if clean_sid.startswith("tt") else "")
     )
@@ -2598,15 +2686,15 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     if tmdb_num:
         tmdb_vids = _fetch_tmdb_tv_videos(tmdb_num)
         if tmdb_vids:
-            merged = dict(fallback_meta)
-            merged["videos"] = tmdb_vids
+            merged = dict(base_meta)
+            merged["videos"] = _merge_provider_and_tmdb_videos(prov_videos, tmdb_vids)
             if not merged.get("tmdb_id"):
                 merged["tmdb_id"] = tmdb_num
             if imdb_id and not merged.get("imdb_id"):
                 merged["imdb_id"] = imdb_id
             return merged
 
-    return fallback_meta
+    return base_meta
 
 
 def list_series_seasons(cfg, params):
@@ -2637,26 +2725,41 @@ def list_series_seasons(cfg, params):
             if dirty:
                 save_artwork_cache(load_artwork_cache())
 
+        series_title_es = str(tmdb_full.get("title_es") or "").strip() or series_title
         poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
         background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
         clearlogo = str(clearlogo or tmdb_full.get("clearlogo") or meta.get("logo") or meta.get("clearlogo") or "").strip()
+        show_rating = float(tmdb_full.get("rating") or 0.0) or extract_rating_value(meta)
+        seasons_meta = tmdb_full.get("seasons_meta") if isinstance(tmdb_full.get("seasons_meta"), dict) else {}
 
         pelis_base_id = extract_pelis_compatible_id(meta, fallback_id=series_id)
 
-        seasons_set = set()
-        has_season_zero = False
+        season_ep_counts = {}
+        season_dates = {}
         for v in videos:
             if not isinstance(v, dict):
                 continue
             sn = parse_int_safe(v.get("season"), default=-1)
-            if sn > 0:
-                seasons_set.add(sn)
-            elif sn == 0:
-                has_season_zero = True
+            if sn < 0:
+                continue
+            season_ep_counts[sn] = season_ep_counts.get(sn, 0) + 1
+            rel_d = str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip()
+            if rel_d and sn not in season_dates:
+                season_dates[sn] = rel_d
 
-        seasons_found = sorted(seasons_set)
-        if not seasons_found and has_season_zero:
-            seasons_found = [0]
+        for k_str, s_info in seasons_meta.items():
+            sn = parse_int_safe(k_str, default=-1)
+            if sn < 0 or not isinstance(s_info, dict):
+                continue
+            if sn not in season_ep_counts:
+                season_ep_counts[sn] = parse_int_safe(s_info.get("episode_count"), default=0)
+            if s_info.get("air_date"):
+                season_dates[sn] = str(s_info["air_date"]).strip()
+
+        positive_seasons = sorted(sn for sn in season_ep_counts.keys() if sn > 0)
+        seasons_found = positive_seasons if positive_seasons else (
+            [0] if 0 in season_ep_counts else []
+        )
 
         if not seasons_found:
             notify(ADDON_NAME, "No se encontraron temporadas para esta serie", xbmcgui.NOTIFICATION_INFO)
@@ -2664,6 +2767,19 @@ def list_series_seasons(cfg, params):
             return
 
         for s_num in seasons_found:
+            s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
+            air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()
+            ep_total = season_ep_counts.get(s_num) or parse_int_safe(s_info.get("episode_count"), default=0)
+            s_rating = float(s_info.get("rating") or 0.0) or show_rating
+            s_poster = str(s_info.get("poster") or poster).strip()
+
+            sub_parts = []
+            if air_date:
+                sub_parts.append(air_date[:10])
+            if ep_total > 0:
+                sub_parts.append(f"{ep_total} episodios")
+            sub_label = " · ".join(sub_parts)
+
             url = build_plugin_url({
                 "action": "episodes",
                 "source": source,
@@ -2671,25 +2787,33 @@ def list_series_seasons(cfg, params):
                 "series_id": series_id,
                 "pelis_base_id": pelis_base_id,
                 "season": str(s_num),
-                "title": series_title,
-                "poster": poster,
+                "title": series_title_es,
+                "poster": s_poster,
                 "background": background,
                 "clearlogo": clearlogo,
             })
             label = f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0"
-            li = xbmcgui.ListItem(label=label)
+            li = xbmcgui.ListItem(label=label, label2=sub_label)
+            if sub_label:
+                li.setLabel2(sub_label)
             info_tag = li.getVideoInfoTag()
             info_tag.setTitle(label)
-            info_tag.setTvShowTitle(series_title)
+            info_tag.setTvShowTitle(series_title_es)
             info_tag.setSeason(s_num)
+            if s_rating > 0.0:
+                info_tag.setRating(s_rating)
+            if air_date:
+                yr = parse_int_safe(air_date[:4], default=0)
+                if yr > 1900:
+                    info_tag.setYear(yr)
             info_tag.setMediaType("season")
-            art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+            art = build_art_dict(poster=s_poster, background=background, clearlogo=clearlogo)
             if art:
                 li.setArt(art)
             xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
 
         xbmcplugin.setContent(HANDLE, "seasons")
-        close_handle(succeeded=True, cache_to_disc=False)
+        close_handle(succeeded=True, cache_to_disc=True)
     except Exception as exc:
         log(f"Error listando temporadas de serie: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al cargar las temporadas", xbmcgui.NOTIFICATION_ERROR)
@@ -2728,16 +2852,20 @@ def list_season_episodes(cfg, params):
             if dirty:
                 save_artwork_cache(load_artwork_cache())
 
+        series_title_es = str(tmdb_full.get("title_es") or "").strip() or series_title
         poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
         background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
         clearlogo = str(clearlogo or tmdb_full.get("clearlogo") or meta.get("logo") or meta.get("clearlogo") or "").strip()
+        show_rating = float(tmdb_full.get("rating") or 0.0) or extract_rating_value(meta)
         resolved_base_id = pelis_base_id or extract_pelis_compatible_id(meta, fallback_id=series_id)
 
         default_ep_duration = int(tmdb_full.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
         episodes = [
             v for v in videos
-            if isinstance(v, dict) and parse_int_safe(v.get("season"), default=-1) == target_season
+            if isinstance(v, dict)
+            and parse_int_safe(v.get("season"), default=-1) == target_season
+            and is_aired_date(v.get("released") or v.get("firstAired") or v.get("air_date") or "")
         ]
         episodes.sort(key=lambda v: parse_int_safe(v.get("episode"), default=0))
 
@@ -2758,6 +2886,15 @@ def list_season_episodes(cfg, params):
             overview = sanitize_plot_text(ep.get("overview") or "")
             thumb = str(ep.get("thumbnail") or poster or background).strip()
             duration_sec = extract_duration_seconds(ep) or default_ep_duration
+            air_date = str(ep.get("released") or ep.get("firstAired") or ep.get("air_date") or "").strip()
+            ep_rating = 0.0
+            try:
+                ep_rating = round(float(ep.get("rating") or 0.0), 1)
+            except Exception:
+                ep_rating = 0.0
+            if ep_rating <= 0.0:
+                ep_rating = show_rating
+
             ep_watched = is_item_watched_in_trakt(
                 cfg,
                 media_id=resolved_base_id or series_id,
@@ -2781,13 +2918,16 @@ def list_season_episodes(cfg, params):
                 )
 
             display_label = f"{target_season}x{ep_num:02d} - {raw_title}" if ep_num > 0 else raw_title
-            full_title = f"{series_title} ({display_label})"
+            full_title = f"{series_title_es} ({display_label})"
+            sub_ep = air_date[:10] if air_date else ""
 
-            li = xbmcgui.ListItem(label=display_label)
+            li = xbmcgui.ListItem(label=display_label, label2=sub_ep)
+            if sub_ep:
+                li.setLabel2(sub_ep)
             li.setProperty("IsPlayable", "true")
             info_tag = li.getVideoInfoTag()
             info_tag.setTitle(display_label)
-            info_tag.setTvShowTitle(series_title)
+            info_tag.setTvShowTitle(series_title_es)
             info_tag.setSeason(target_season)
             if ep_num > 0:
                 info_tag.setEpisode(ep_num)
@@ -2795,6 +2935,16 @@ def list_season_episodes(cfg, params):
                 info_tag.setPlot(overview)
             if duration_sec > 0:
                 info_tag.setDuration(duration_sec)
+            if ep_rating > 0.0:
+                info_tag.setRating(ep_rating)
+            if air_date:
+                try:
+                    info_tag.setFirstAired(air_date[:10])
+                except Exception:
+                    pass
+                yr = parse_int_safe(air_date[:4], default=0)
+                if yr > 1900:
+                    info_tag.setYear(yr)
             if ep_watched:
                 info_tag.setPlaycount(1)
             elif isinstance(ep_resume, dict) and float(ep_resume.get("progress") or 0.0) > 0.0:
@@ -2825,7 +2975,7 @@ def list_season_episodes(cfg, params):
                 li,
                 media_id=ep_id,
                 media_type="series",
-                title=series_title,
+                title=series_title_es,
                 season=target_season,
                 episode=ep_num,
             )
@@ -2841,7 +2991,7 @@ def list_season_episodes(cfg, params):
                 "media_type": "series",
                 "media_id": ep_id,
                 "title": full_title,
-                "series_title": series_title,
+                "series_title": series_title_es,
                 "season": str(target_season),
                 "episode": str(ep_num),
                 "duration_sec": str(duration_sec) if duration_sec > 0 else "",
@@ -2852,7 +3002,7 @@ def list_season_episodes(cfg, params):
             xbmcplugin.addDirectoryItem(HANDLE, play_url, li, isFolder=False)
 
         xbmcplugin.setContent(HANDLE, "episodes")
-        close_handle(succeeded=True, cache_to_disc=False)
+        close_handle(succeeded=True, cache_to_disc=True)
     except Exception as exc:
         log(f"Error listando episodios de temporada: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al cargar los episodios", xbmcgui.NOTIFICATION_ERROR)
