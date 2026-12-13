@@ -36,7 +36,6 @@ KODI_LOG_PATH = os.path.join(xbmcvfs.translatePath("special://logpath/"), "kodi.
 DEFAULT_CONFIG = {
     "manifest_url": "",
     "reborn_manifest_url": "",
-    "aiometadata_manifest_url": "",
     "ad_apikey": "",
     "resolve_unrestricted": True,
     "show_filter_in_catalogs": False,
@@ -44,7 +43,6 @@ DEFAULT_CONFIG = {
     "trakt_client_secret": "",
 }
 
-INTERNAL_AIO_IDS = {"search.movie", "search.series", "calendar-videos", "aiom.similar"}
 REBORN_SEARCH_IDS = {"reborn-movies", "reborn-series"}
 REBORN_ROOT_IDS = {
     "reborn-tendencia",
@@ -153,6 +151,13 @@ def clean_val(val):
     return s
 
 
+def normalize_section_type(raw_type):
+    t = str(raw_type or "movie").strip().lower()
+    if t in ("series", "tv", "show", "episode", "anime.series"):
+        return "series"
+    return "movie"
+
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     if os.path.exists(CONFIG_PATH):
@@ -162,11 +167,9 @@ def load_config():
             if isinstance(data, dict):
                 raw_pelis = data.get("manifest_url") or data.get("pelis_manifest_url") or data.get("pelis_url") or ""
                 raw_reborn = data.get("reborn_manifest_url") or data.get("reborn_url") or ""
-                raw_aio = data.get("aiometadata_manifest_url") or data.get("aio_manifest_url") or data.get("aio_url") or ""
                 raw_key = data.get("ad_apikey") or data.get("alldebrid_apikey") or data.get("apikey") or ""
                 cfg["manifest_url"] = str(raw_pelis).strip()
                 cfg["reborn_manifest_url"] = str(raw_reborn).strip()
-                cfg["aiometadata_manifest_url"] = str(raw_aio).strip()
                 cfg["ad_apikey"] = str(raw_key).strip()
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", True))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
@@ -183,7 +186,6 @@ def save_config(cfg):
         clean_cfg = {
             "manifest_url": str(cfg.get("manifest_url") or "").strip(),
             "reborn_manifest_url": str(cfg.get("reborn_manifest_url") or "").strip(),
-            "aiometadata_manifest_url": str(cfg.get("aiometadata_manifest_url") or "").strip(),
             "ad_apikey": str(cfg.get("ad_apikey") or "").strip(),
             "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
             "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
@@ -1121,14 +1123,6 @@ def configure_dialog(prompt_if_missing=False):
     if new_reborn_url is False:
         new_reborn_url = cfg["reborn_manifest_url"]
 
-    new_aio_url = dialog.input(
-        "URL del manifest.json de AIOMetadata (opcional)",
-        defaultt=cfg["aiometadata_manifest_url"],
-        type=xbmcgui.INPUT_ALPHANUM,
-    )
-    if new_aio_url is False:
-        new_aio_url = cfg["aiometadata_manifest_url"]
-
     new_key = dialog.input(
         "API Key de AllDebrid",
         defaultt=cfg["ad_apikey"],
@@ -1153,7 +1147,6 @@ def configure_dialog(prompt_if_missing=False):
 
     cfg["manifest_url"] = str(new_pelis_url).strip()
     cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
-    cfg["aiometadata_manifest_url"] = str(new_aio_url).strip()
     cfg["ad_apikey"] = str(new_key).strip()
     cfg["resolve_unrestricted"] = bool(resolve_choice)
     cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
@@ -1297,64 +1290,9 @@ def build_stream_url(manifest_url, media_type, media_id):
     return f"{base}/stream/{urllib.parse.quote(str(media_type), safe='')}/{encoded_id}.json"
 
 
-def type_badge(media_type):
-    t = str(media_type or "").lower()
-    if t in ("series", "tv", "anime.series"):
-        return "Series"
-    if t in ("anime", "anime.movie"):
-        return "Anime"
-    return "Películas"
-
-
-def format_aio_catalog_label(cat):
-    cat_type = str(cat.get("type") or "movie").strip()
-    raw_name = str(cat.get("name") or cat.get("id") or "").strip()
-    badge = type_badge(cat_type)
-    if badge.lower() in raw_name.lower() or "película" in raw_name.lower() or "serie" in raw_name.lower():
-        return raw_name
-    return f"{raw_name} ({badge})"
-
-
 def format_reborn_catalog_label(cat):
-    cat_type = str(cat.get("type") or "movie").strip()
     raw_name = str(cat.get("name") or cat.get("id") or "").strip()
-    badge = type_badge(cat_type)
-    return f"Reborn · {raw_name} ({badge})"
-
-
-def classify_aio_group(cat):
-    cid = str(cat.get("id") or "").lower()
-    ctype = str(cat.get("type") or "").lower()
-    if cid.startswith("mal.") or "anime" in ctype:
-        return "anime"
-    if ".streaming." in cid or "movistar" in cid or "sky_showtime" in cid:
-        return "platforms"
-    if cid.startswith(("tmdb.trending", "tmdb.top", "trakt.")):
-        return "trending"
-    if ".genres." in cid:
-        return "genres"
-    if ".theme." in cid:
-        return "themes"
-    if ".studios." in cid:
-        return "studios"
-    if ".decades." in cid:
-        return "decades"
-    if ".world." in cid:
-        return "world"
-    return "other"
-
-
-AIO_GROUPS = [
-    ("trending", "Tendencias, Top y Recomendaciones"),
-    ("platforms", "Plataformas de Streaming"),
-    ("anime", "Anime (MyAnimeList)"),
-    ("genres", "Por Género"),
-    ("themes", "Por Temática"),
-    ("studios", "Por Estudio"),
-    ("decades", "Por Década"),
-    ("world", "Por País / Región"),
-    ("other", "Otros Catálogos"),
-]
+    return raw_name or str(cat.get("id") or "")
 
 
 def extract_duration_seconds(meta_obj):
@@ -1529,9 +1467,7 @@ def add_catalog_directory_item(cat, source, logo=""):
     if not cat_id:
         return
 
-    if source == "aiometadata":
-        label = format_aio_catalog_label(cat)
-    elif source == "reborn":
+    if source == "reborn":
         label = format_reborn_catalog_label(cat)
     else:
         label = str(cat.get("name") or f"{cat_type} - {cat_id}").strip()
@@ -1555,8 +1491,6 @@ def list_root_catalogs(cfg, force_refresh=False):
     sources = [("pelis", "PeLiS", cfg.get("manifest_url") or "")]
     if cfg.get("reborn_manifest_url"):
         sources.append(("reborn", "Reborn", cfg.get("reborn_manifest_url") or ""))
-    if cfg.get("aiometadata_manifest_url"):
-        sources.append(("aiometadata", "AIOMetadata", cfg.get("aiometadata_manifest_url") or ""))
 
     total_sources = len(sources)
     progress = None
@@ -1572,8 +1506,6 @@ def list_root_catalogs(cfg, force_refresh=False):
     pelis_ok = False
     reborn_manifest = {}
     reborn_ok = False
-    aio_manifest = {}
-    aio_ok = False
 
     for idx, (s_key, s_label, s_url) in enumerate(sources):
         if progress is not None:
@@ -1584,8 +1516,6 @@ def list_root_catalogs(cfg, force_refresh=False):
             pelis_manifest, pelis_ok = m_data, m_ok
         elif s_key == "reborn":
             reborn_manifest, reborn_ok = m_data, m_ok
-        elif s_key == "aiometadata":
-            aio_manifest, aio_ok = m_data, m_ok
         if progress is not None:
             done_count = idx + 1
             pct_done = int((done_count / max(total_sources, 1)) * 100)
@@ -1603,9 +1533,6 @@ def list_root_catalogs(cfg, force_refresh=False):
     reborn_catalogs = reborn_manifest.get("catalogs") if isinstance(reborn_manifest.get("catalogs"), list) else []
     reborn_logo = str(reborn_manifest.get("logo") or pelis_logo).strip()
 
-    aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
-    aio_logo = str(aio_manifest.get("logo") or pelis_logo).strip()
-
     valid_pelis = [c for c in pelis_catalogs if isinstance(c, dict) and str(c.get("id") or "").strip()]
     valid_reborn = [
         c for c in reborn_catalogs
@@ -1613,24 +1540,18 @@ def list_root_catalogs(cfg, force_refresh=False):
         and str(c.get("id") or "").strip()
         and str(c.get("id") or "").strip() not in REBORN_SEARCH_IDS
     ]
-    valid_aio = [
-        c for c in aio_catalogs
-        if isinstance(c, dict)
-        and str(c.get("id") or "").strip()
-        and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
-    ]
-    total_cats = len(valid_pelis) + len(valid_reborn) + len(valid_aio)
+    total_cats = len(valid_pelis) + len(valid_reborn)
 
     if force_refresh:
         if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
-            notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en config.json", xbmcgui.NOTIFICATION_WARNING)
-        elif not pelis_ok and not reborn_ok and not aio_ok:
+            notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en Ajustes", xbmcgui.NOTIFICATION_WARNING)
+        elif not pelis_ok and not reborn_ok:
             notify(ADDON_NAME, "Error descargando catálogos (0 añadidos)", xbmcgui.NOTIFICATION_ERROR)
         else:
             notify(
                 ADDON_NAME,
-                "{0} catálogos cargados (PeLiS: {1} · Reborn: {2} · AIO: {3})".format(
-                    total_cats, len(valid_pelis), len(valid_reborn), len(valid_aio)
+                "{0} catálogos cargados (PeLiS: {1} · Reborn: {2})".format(
+                    total_cats, len(valid_pelis), len(valid_reborn)
                 ),
                 xbmcgui.NOTIFICATION_INFO,
             )
@@ -1640,108 +1561,174 @@ def list_root_catalogs(cfg, force_refresh=False):
             trigger_kodi_widgets_refresh()
         return
 
-    for cat in pelis_catalogs:
-        if isinstance(cat, dict):
-            add_catalog_directory_item(cat, source="pelis", logo=pelis_logo)
+    main_logo = pelis_logo or reborn_logo
 
-    reborn_genre_catalogs = []
-    for cat in reborn_catalogs:
-        if not isinstance(cat, dict):
-            continue
-        cid = str(cat.get("id") or "").strip()
-        if not cid or cid in REBORN_SEARCH_IDS:
-            continue
-        if cid in REBORN_ROOT_IDS:
-            add_catalog_directory_item(cat, source="reborn", logo=reborn_logo)
-        else:
-            reborn_genre_catalogs.append(cat)
+    movies_url = build_plugin_url({"action": "section_menu", "section": "movie"})
+    li_movies = xbmcgui.ListItem(label="Películas")
+    if main_logo:
+        li_movies.setArt({"icon": main_logo, "thumb": main_logo, "fanart": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, movies_url, li_movies, isFolder=True)
 
-    if reborn_genre_catalogs:
-        rg_url = build_plugin_url({"action": "reborn_genres"})
-        li_rg = xbmcgui.ListItem(label=f"Reborn · Por Género ({len(reborn_genre_catalogs)})")
-        if reborn_logo:
-            li_rg.setArt({"icon": reborn_logo, "thumb": reborn_logo, "fanart": reborn_logo})
-        xbmcplugin.addDirectoryItem(HANDLE, rg_url, li_rg, isFolder=True)
+    series_url = build_plugin_url({"action": "section_menu", "section": "series"})
+    li_series = xbmcgui.ListItem(label="Series")
+    if main_logo:
+        li_series.setArt({"icon": main_logo, "thumb": main_logo, "fanart": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, series_url, li_series, isFolder=True)
 
-    aio_home_catalogs = []
-    aio_extra_catalogs = []
-    for cat in aio_catalogs:
-        if not isinstance(cat, dict):
-            continue
-        cid = str(cat.get("id") or "").strip()
-        if not cid or cid in INTERNAL_AIO_IDS:
-            continue
-        if bool(cat.get("showInHome")):
-            aio_home_catalogs.append(cat)
-        else:
-            aio_extra_catalogs.append(cat)
-
-    for cat in aio_home_catalogs:
-        add_catalog_directory_item(cat, source="aiometadata", logo=aio_logo)
-
-    if aio_extra_catalogs:
-        more_url = build_plugin_url({"action": "aio_groups"})
-        li_more = xbmcgui.ListItem(label="AIOMetadata · Más catálogos...")
-        if aio_logo:
-            li_more.setArt({"icon": aio_logo, "thumb": aio_logo, "fanart": aio_logo})
-        xbmcplugin.addDirectoryItem(HANDLE, more_url, li_more, isFolder=True)
-
-    trakt_progress_url = build_plugin_url({"action": "trakt_progress"})
-    li_tp = xbmcgui.ListItem(label="Trakt · Series en progreso")
-    if pelis_logo:
-        li_tp.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, trakt_progress_url, li_tp, isFolder=True)
-
-    trakt_wl_movies_url = build_plugin_url({"action": "trakt_watchlist", "media_type": "movies"})
-    li_twm = xbmcgui.ListItem(label="Trakt · Watchlist (Películas)")
-    if pelis_logo:
-        li_twm.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, trakt_wl_movies_url, li_twm, isFolder=True)
-
-    trakt_wl_shows_url = build_plugin_url({"action": "trakt_watchlist", "media_type": "shows"})
-    li_tws = xbmcgui.ListItem(label="Trakt · Watchlist (Series)")
-    if pelis_logo:
-        li_tws.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, trakt_wl_shows_url, li_tws, isFolder=True)
-
-    trakt_lists_url = build_plugin_url({"action": "trakt_lists"})
-    li_tl = xbmcgui.ListItem(label="Trakt · Mis listas")
-    if pelis_logo:
-        li_tl.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, trakt_lists_url, li_tl, isFolder=True)
-
-    trakt_auth_url = build_plugin_url({"action": "trakt_auth"})
-    li_ta = xbmcgui.ListItem(label="Vincular / Autorizar cuenta de Trakt")
-    if pelis_logo:
-        li_ta.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, trakt_auth_url, li_ta, isFolder=False)
-
-    search_url = build_plugin_url({"action": "search"})
-    li_search = xbmcgui.ListItem(label="Buscar Película o Serie")
-    if aio_logo or reborn_logo or pelis_logo:
-        icon_s = aio_logo or reborn_logo or pelis_logo
-        li_search.setArt({"icon": icon_s, "thumb": icon_s})
-    xbmcplugin.addDirectoryItem(HANDLE, search_url, li_search, isFolder=True)
-
-    refresh_url = build_plugin_url({"action": "root", "refresh": "1"})
-    li_refresh = xbmcgui.ListItem(label="Actualizar catálogos (PeLiS, Reborn y AIOMetadata)")
-    if pelis_logo:
-        li_refresh.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=True)
-
-    cfg_url = build_plugin_url({"action": "configure"})
-    li_cfg = xbmcgui.ListItem(label="Configurar URLs y API Key")
-    if pelis_logo:
-        li_cfg.setArt({"icon": pelis_logo, "thumb": pelis_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, cfg_url, li_cfg, isFolder=False)
+    settings_url = build_plugin_url({"action": "settings_menu"})
+    li_settings = xbmcgui.ListItem(label="Ajustes")
+    if main_logo:
+        li_settings.setArt({"icon": main_logo, "thumb": main_logo, "fanart": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, settings_url, li_settings, isFolder=True)
 
     xbmcplugin.setContent(HANDLE, "files")
     close_handle(succeeded=True, cache_to_disc=not force_refresh)
 
 
-def list_reborn_genres(cfg):
+def list_settings_menu(cfg):
     if HANDLE < 0:
         return
+
+    pelis_manifest, _ = fetch_manifest(cfg.get("manifest_url"), cache_key="pelis")
+    reborn_manifest, _ = fetch_manifest(cfg.get("reborn_manifest_url"), cache_key="reborn")
+    main_logo = str(pelis_manifest.get("logo") or reborn_manifest.get("logo") or "").strip()
+
+    cfg_url = build_plugin_url({"action": "configure"})
+    li_cfg = xbmcgui.ListItem(label="URLs y API Key (PeLiS, Reborn, AllDebrid)")
+    if main_logo:
+        li_cfg.setArt({"icon": main_logo, "thumb": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, cfg_url, li_cfg, isFolder=False)
+
+    trakt_auth_url = build_plugin_url({"action": "trakt_auth"})
+    li_ta = xbmcgui.ListItem(label="Vincular / Autorizar cuenta de Trakt")
+    if main_logo:
+        li_ta.setArt({"icon": main_logo, "thumb": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_auth_url, li_ta, isFolder=False)
+
+    refresh_url = build_plugin_url({"action": "root", "refresh": "1"})
+    li_refresh = xbmcgui.ListItem(label="Actualizar catálogos (PeLiS y Reborn)")
+    if main_logo:
+        li_refresh.setArt({"icon": main_logo, "thumb": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=True)
+
+    xbmcplugin.setContent(HANDLE, "files")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def list_section_menu(cfg, params):
+    if HANDLE < 0:
+        return
+
+    section = normalize_section_type(params.get("section"))
+    is_series = section == "series"
+
+    pelis_manifest, _ = fetch_manifest(cfg.get("manifest_url"), cache_key="pelis")
+    reborn_manifest, _ = fetch_manifest(cfg.get("reborn_manifest_url"), cache_key="reborn")
+
+    pelis_logo = str(pelis_manifest.get("logo") or "").strip()
+    reborn_logo = str(reborn_manifest.get("logo") or pelis_logo).strip()
+
+    if cfg.get("manifest_url"):
+        url_pelis = build_plugin_url({"action": "provider_catalogs", "source": "pelis", "section": section})
+        li_p = xbmcgui.ListItem(label="Catálogos PeLiS")
+        if pelis_logo:
+            li_p.setArt({"icon": pelis_logo, "thumb": pelis_logo, "fanart": pelis_logo})
+        xbmcplugin.addDirectoryItem(HANDLE, url_pelis, li_p, isFolder=True)
+
+    if cfg.get("reborn_manifest_url"):
+        url_reborn = build_plugin_url({"action": "provider_catalogs", "source": "reborn", "section": section})
+        li_r = xbmcgui.ListItem(label="Catálogos Reborn")
+        if reborn_logo:
+            li_r.setArt({"icon": reborn_logo, "thumb": reborn_logo, "fanart": reborn_logo})
+        xbmcplugin.addDirectoryItem(HANDLE, url_reborn, li_r, isFolder=True)
+
+    if is_series:
+        url_prog = build_plugin_url({"action": "trakt_progress"})
+        li_prog = xbmcgui.ListItem(label="Trakt · Series en progreso")
+        if pelis_logo:
+            li_prog.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+        xbmcplugin.addDirectoryItem(HANDLE, url_prog, li_prog, isFolder=True)
+
+    url_wl = build_plugin_url({
+        "action": "trakt_watchlist",
+        "media_type": "shows" if is_series else "movies",
+    })
+    li_wl = xbmcgui.ListItem(label="Trakt · Watchlist")
+    if pelis_logo:
+        li_wl.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, url_wl, li_wl, isFolder=True)
+
+    url_lists = build_plugin_url({"action": "trakt_lists", "section": section})
+    li_lists = xbmcgui.ListItem(label="Trakt · Mis listas")
+    if pelis_logo:
+        li_lists.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, url_lists, li_lists, isFolder=True)
+
+    url_search = build_plugin_url({"action": "search", "section": section})
+    li_search = xbmcgui.ListItem(label="Buscar por título")
+    if reborn_logo or pelis_logo:
+        ic_s = reborn_logo or pelis_logo
+        li_search.setArt({"icon": ic_s, "thumb": ic_s})
+    xbmcplugin.addDirectoryItem(HANDLE, url_search, li_search, isFolder=True)
+
+    url_genres = build_plugin_url({"action": "genre_search", "section": section})
+    li_genres = xbmcgui.ListItem(label="Buscar por géneros")
+    if reborn_logo or pelis_logo:
+        ic_g = reborn_logo or pelis_logo
+        li_genres.setArt({"icon": ic_g, "thumb": ic_g})
+    xbmcplugin.addDirectoryItem(HANDLE, url_genres, li_genres, isFolder=True)
+
+    xbmcplugin.setContent(HANDLE, "files")
+    close_handle(succeeded=True, cache_to_disc=True)
+
+
+def list_provider_catalogs(cfg, params):
+    if HANDLE < 0:
+        return
+
+    source = str(params.get("source") or "pelis").strip().lower()
+    section = normalize_section_type(params.get("section"))
+    manifest = get_source_manifest(cfg, source)
+    catalogs = manifest.get("catalogs") if isinstance(manifest.get("catalogs"), list) else []
+    logo = str(manifest.get("logo") or "").strip()
+
+    filtered = []
+    for cat in catalogs:
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("id") or "").strip()
+        if not cid:
+            continue
+        if source == "reborn" and cid in REBORN_SEARCH_IDS:
+            continue
+        ctype = str(cat.get("type") or "movie").strip().lower()
+        cat_sec = normalize_section_type(ctype)
+        if cat_sec == section:
+            filtered.append(cat)
+
+    if source == "reborn":
+        root_cats = [c for c in filtered if str(c.get("id") or "").strip() in REBORN_ROOT_IDS]
+        genre_cats = [c for c in filtered if str(c.get("id") or "").strip() not in REBORN_ROOT_IDS]
+        for cat in root_cats:
+            add_catalog_directory_item(cat, source="reborn", logo=logo)
+        if genre_cats:
+            rg_url = build_plugin_url({"action": "reborn_genres", "section": section})
+            li_rg = xbmcgui.ListItem(label=f"Por Género ({len(genre_cats)})")
+            if logo:
+                li_rg.setArt({"icon": logo, "thumb": logo, "fanart": logo})
+            xbmcplugin.addDirectoryItem(HANDLE, rg_url, li_rg, isFolder=True)
+    else:
+        for cat in filtered:
+            add_catalog_directory_item(cat, source=source, logo=logo)
+
+    xbmcplugin.setContent(HANDLE, "files")
+    close_handle(succeeded=True, cache_to_disc=True)
+
+
+def list_reborn_genres(cfg, params=None):
+    if HANDLE < 0:
+        return
+    section = normalize_section_type((params or {}).get("section"))
     reborn_manifest, _ = fetch_manifest(cfg.get("reborn_manifest_url"), cache_key="reborn")
     reborn_catalogs = reborn_manifest.get("catalogs") if isinstance(reborn_manifest.get("catalogs"), list) else []
     reborn_logo = str(reborn_manifest.get("logo") or "").strip()
@@ -1752,55 +1739,71 @@ def list_reborn_genres(cfg):
         cid = str(cat.get("id") or "").strip()
         if not cid or cid in REBORN_SEARCH_IDS or cid in REBORN_ROOT_IDS:
             continue
+        if normalize_section_type(cat.get("type")) != section:
+            continue
         add_catalog_directory_item(cat, source="reborn", logo=reborn_logo)
 
     xbmcplugin.setContent(HANDLE, "files")
     close_handle(succeeded=True, cache_to_disc=True)
 
 
-def list_aio_groups(cfg, params):
+def browse_by_genre(cfg, params):
     if HANDLE < 0:
         return
 
-    aio_manifest, _ = fetch_manifest(cfg.get("aiometadata_manifest_url"), cache_key="aiometadata")
-    aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
-    aio_logo = str(aio_manifest.get("logo") or "").strip()
+    section = normalize_section_type(params.get("section"))
+    picked_genre = clean_val(params.get("genre"))
 
-    extra_catalogs = [
-        c for c in aio_catalogs
-        if isinstance(c, dict)
-        and str(c.get("id") or "").strip()
-        and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
-        and not bool(c.get("showInHome"))
-    ]
+    sources_order = []
+    if cfg.get("manifest_url"):
+        sources_order.append(("pelis", fetch_manifest(cfg["manifest_url"], cache_key="pelis")[0]))
+    if cfg.get("reborn_manifest_url"):
+        sources_order.append(("reborn", fetch_manifest(cfg["reborn_manifest_url"], cache_key="reborn")[0]))
 
-    selected_group = str(params.get("group") or "").strip()
-    if not selected_group:
-        grouped = {}
-        for cat in extra_catalogs:
-            g_key = classify_aio_group(cat)
-            grouped.setdefault(g_key, []).append(cat)
-
-        for g_key, g_title in AIO_GROUPS:
-            items = grouped.get(g_key) or []
-            if not items:
+    genres_map = {}
+    for s_key, man in sources_order:
+        cats = man.get("catalogs") if isinstance(man.get("catalogs"), list) else []
+        for cat in cats:
+            if not isinstance(cat, dict):
                 continue
-            url = build_plugin_url({"action": "aio_groups", "group": g_key})
-            li = xbmcgui.ListItem(label=f"{g_title} ({len(items)})")
-            if aio_logo:
-                li.setArt({"icon": aio_logo, "thumb": aio_logo, "fanart": aio_logo})
-            xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+            cid = str(cat.get("id") or "").strip()
+            if not cid or cid in REBORN_SEARCH_IDS:
+                continue
+            if normalize_section_type(cat.get("type")) != section:
+                continue
+            g_opts, _, _ = get_catalog_extra_info(cat)
+            if g_opts:
+                for g in g_opts:
+                    genres_map.setdefault(g, (s_key, str(cat.get("type") or section), cid))
 
-        xbmcplugin.setContent(HANDLE, "files")
-        close_handle(succeeded=True, cache_to_disc=True)
+    if not genres_map:
+        notify(ADDON_NAME, "No hay géneros disponibles en los catálogos", xbmcgui.NOTIFICATION_INFO)
+        close_handle(succeeded=False)
         return
 
-    for cat in extra_catalogs:
-        if classify_aio_group(cat) == selected_group:
-            add_catalog_directory_item(cat, source="aiometadata", logo=aio_logo)
+    genre_names = sorted(genres_map.keys(), key=lambda x: x.lower())
+    if not picked_genre:
+        idx = xbmcgui.Dialog().select(
+            f"Géneros de {'Series' if section == 'series' else 'Películas'}",
+            genre_names,
+        )
+        if idx < 0:
+            close_handle(succeeded=False)
+            return
+        picked_genre = genre_names[idx]
 
-    xbmcplugin.setContent(HANDLE, "files")
-    close_handle(succeeded=True, cache_to_disc=True)
+    target = genres_map.get(picked_genre)
+    if not target:
+        close_handle(succeeded=False)
+        return
+
+    s_key, c_type, c_id = target
+    list_catalog_items(cfg, {
+        "source": s_key,
+        "type": c_type,
+        "id": c_id,
+        "genre": picked_genre,
+    })
 
 
 def extract_best_trakt_id(ids_obj):
@@ -1922,6 +1925,7 @@ def list_trakt_user_lists(cfg, params):
     if HANDLE < 0:
         return
 
+    section = normalize_section_type(params.get("section"))
     user_slug = str(params.get("user_slug") or "").strip()
     list_slug = str(params.get("list_slug") or "").strip()
 
@@ -1946,6 +1950,7 @@ def list_trakt_user_lists(cfg, params):
                 "action": "trakt_lists",
                 "user_slug": u_slug,
                 "list_slug": l_slug,
+                "section": section,
             })
             li = xbmcgui.ListItem(label=l_name)
             xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
@@ -1965,6 +1970,8 @@ def list_trakt_user_lists(cfg, params):
             continue
         itype = str(entry.get("type") or "movie").strip().lower()
         is_series = itype in ("show", "series", "tv")
+        if (section == "series" and not is_series) or (section == "movie" and is_series):
+            continue
         obj = entry.get("show" if is_series else "movie")
         if not isinstance(obj, dict):
             continue
@@ -1990,25 +1997,20 @@ def list_trakt_user_lists(cfg, params):
             "imdbRating": tmdb_info.get("rating") or "",
         })
 
-    render_metas_directory(cfg, metas, default_type="movie", source="pelis")
-    xbmcplugin.setContent(HANDLE, "movies")
+    render_metas_directory(cfg, metas, default_type=section, source="pelis")
+    xbmcplugin.setContent(HANDLE, "tvshows" if section == "series" else "movies")
     close_handle(succeeded=True, cache_to_disc=False)
 
 
 def get_source_manifest_url(cfg, source):
     if source == "reborn" and cfg.get("reborn_manifest_url"):
         return cfg["reborn_manifest_url"]
-    if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
-        return cfg["aiometadata_manifest_url"]
     return cfg["manifest_url"]
 
 
 def get_source_manifest(cfg, source):
     if source == "reborn" and cfg.get("reborn_manifest_url"):
         data, _ = fetch_manifest(cfg["reborn_manifest_url"], cache_key="reborn")
-        return data
-    if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
-        data, _ = fetch_manifest(cfg["aiometadata_manifest_url"], cache_key="aiometadata")
         return data
     data, _ = fetch_manifest(cfg["manifest_url"], cache_key="pelis")
     return data
@@ -2177,62 +2179,48 @@ def search_catalogs(cfg, params):
     if HANDLE < 0:
         return
 
+    section = normalize_section_type(params.get("section"))
+    is_series = section == "series"
     query = clean_val(params.get("q"))
     if not query:
-        entered = xbmcgui.Dialog().input("Buscar película o serie", type=xbmcgui.INPUT_ALPHANUM)
+        prompt_lbl = "Buscar serie" if is_series else "Buscar película"
+        entered = xbmcgui.Dialog().input(prompt_lbl, type=xbmcgui.INPUT_ALPHANUM)
         if not entered:
             close_handle(succeeded=False)
             return
         query = entered.strip()
 
     reborn_url = cfg.get("reborn_manifest_url")
-    aio_url = cfg.get("aiometadata_manifest_url")
     combined_metas = []
 
     if reborn_url:
-        for m_type, s_id in (("movie", "reborn-movies"), ("series", "reborn-series")):
-            search_endpoint = build_catalog_url(reborn_url, m_type, s_id, extra_args={"search": query})
-            log(f"Buscando en Reborn ({m_type}): {search_endpoint}")
-            try:
-                resp = requests.get(search_endpoint, timeout=TIMEOUT)
-                if resp.ok:
-                    data = resp.json()
-                    metas = data.get("metas") if isinstance(data.get("metas"), list) else []
-                    combined_metas.extend(metas)
-            except Exception as exc:
-                log(f"Error buscando en Reborn ({m_type}): {exc}", xbmc.LOGWARNING)
-
-    if aio_url:
-        for m_type, s_id in (("movie", "search.movie"), ("series", "search.series")):
-            search_endpoint = build_catalog_url(aio_url, m_type, s_id, extra_args={"search": query})
-            log(f"Buscando en AIOMetadata ({m_type}): {search_endpoint}")
-            try:
-                resp = requests.get(search_endpoint, timeout=TIMEOUT)
-                if resp.ok:
-                    data = resp.json()
-                    metas = data.get("metas") if isinstance(data.get("metas"), list) else []
-                    combined_metas.extend(metas)
-            except Exception as exc:
-                log(f"Error buscando en AIOMetadata ({m_type}): {exc}", xbmc.LOGWARNING)
+        s_id = "reborn-series" if is_series else "reborn-movies"
+        search_endpoint = build_catalog_url(reborn_url, section, s_id, extra_args={"search": query})
+        log(f"Buscando en Reborn ({section}): {search_endpoint}")
+        try:
+            resp = requests.get(search_endpoint, timeout=TIMEOUT)
+            if resp.ok:
+                data = resp.json()
+                metas = data.get("metas") if isinstance(data.get("metas"), list) else []
+                combined_metas.extend(metas)
+        except Exception as exc:
+            log(f"Error buscando en Reborn ({section}): {exc}", xbmc.LOGWARNING)
 
     if combined_metas:
-        default_src = "reborn" if reborn_url and not aio_url else ("aiometadata" if aio_url else "pelis")
-        render_metas_directory(cfg, combined_metas, default_type="movie", source=default_src)
-        xbmcplugin.setContent(HANDLE, "movies")
+        render_metas_directory(cfg, combined_metas, default_type=section, source="reborn")
+        xbmcplugin.setContent(HANDLE, "tvshows" if is_series else "movies")
         close_handle(succeeded=True, cache_to_disc=False)
         return
 
+    tmdb_ep = "tv" if is_series else "movie"
     try:
         resp = requests.get(
-            "https://api.themoviedb.org/3/search/multi",
+            f"https://api.themoviedb.org/3/search/{tmdb_ep}",
             params={"api_key": TMDB_PUBLIC_API_KEY, "query": query, "language": "es-ES"},
             timeout=10,
         )
         if resp.ok:
             for item in resp.json().get("results") or []:
-                mtype = item.get("media_type")
-                if mtype not in ("movie", "tv"):
-                    continue
                 tid = item.get("id")
                 title = item.get("title") or item.get("name") or ""
                 poster_path = item.get("poster_path") or ""
@@ -2240,7 +2228,7 @@ def search_catalogs(cfg, params):
                 date_str = item.get("release_date") or item.get("first_air_date") or ""
                 combined_metas.append({
                     "id": f"tmdb:{tid}",
-                    "type": "series" if mtype == "tv" else "movie",
+                    "type": section,
                     "name": title,
                     "poster": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "",
                     "background": f"https://image.tmdb.org/t/p/w1280{bg_path}" if bg_path else "",
@@ -2256,8 +2244,8 @@ def search_catalogs(cfg, params):
         close_handle(succeeded=False)
         return
 
-    render_metas_directory(cfg, combined_metas, default_type="movie", source="pelis")
-    xbmcplugin.setContent(HANDLE, "movies")
+    render_metas_directory(cfg, combined_metas, default_type=section, source="pelis")
+    xbmcplugin.setContent(HANDLE, "tvshows" if is_series else "movies")
     close_handle(succeeded=True, cache_to_disc=False)
 
 
@@ -2288,12 +2276,6 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series"):
     if source == "reborn" and cfg.get("reborn_manifest_url"):
         for t in types_to_try:
             u = build_meta_url(cfg["reborn_manifest_url"], t, series_id)
-            if u not in urls_to_try:
-                urls_to_try.append(u)
-
-    if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
-        for t in types_to_try:
-            u = build_meta_url(cfg["aiometadata_manifest_url"], t, series_id)
             if u not in urls_to_try:
                 urls_to_try.append(u)
 
@@ -2564,20 +2546,6 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
                     return f"{bridged}{suffix}"
         except Exception as exc:
             log(f"Error haciendo puente de ID '{clean_id}' en Reborn: {exc}", xbmc.LOGWARNING)
-
-    aio_url = cfg.get("aiometadata_manifest_url")
-    if aio_url:
-        try:
-            u = build_meta_url(aio_url, meta_type or "movie", base_prefix_id)
-            resp = requests.get(u, timeout=10)
-            if resp.ok:
-                meta_obj = resp.json().get("meta") if isinstance(resp.json(), dict) else {}
-                bridged = extract_pelis_compatible_id(meta_obj, fallback_id="")
-                if bridged.startswith(("tt", "tmdb:")):
-                    log(f"Puente AIOMetadata {clean_id} -> {bridged}{suffix}")
-                    return f"{bridged}{suffix}"
-        except Exception as exc:
-            log(f"Error haciendo puente de ID '{clean_id}' en AIOMetadata: {exc}", xbmc.LOGWARNING)
 
     if title:
         clean_t = re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip()
@@ -2933,7 +2901,7 @@ def play_media(cfg, params):
     if not cfg["manifest_url"] and not cfg["reborn_manifest_url"]:
         cfg = configure_dialog(prompt_if_missing=True)
     if not cfg or (not cfg["manifest_url"] and not cfg["reborn_manifest_url"]):
-        notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en config.json", xbmcgui.NOTIFICATION_ERROR)
+        notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en Ajustes", xbmcgui.NOTIFICATION_ERROR)
         abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
@@ -3083,15 +3051,23 @@ def main():
     log(f"Arranque con argv={sys.argv[1:]} action={action} params={params}")
 
     cfg = load_config()
-    if not cfg["manifest_url"] and not cfg["reborn_manifest_url"] and action not in ("configure", "trakt_auth"):
+    if not cfg["manifest_url"] and not cfg["reborn_manifest_url"] and action not in ("configure", "trakt_auth", "settings_menu"):
         cfg = configure_dialog(prompt_if_missing=True) or cfg
 
-    if action == "configure":
+    if action == "settings_menu":
+        list_settings_menu(cfg)
+    elif action == "configure":
         configure_dialog(prompt_if_missing=False)
         close_handle(succeeded=False)
     elif action == "trakt_auth":
         authorize_trakt_dialog(cfg)
         close_handle(succeeded=False)
+    elif action == "section_menu":
+        list_section_menu(cfg, params)
+    elif action == "provider_catalogs":
+        list_provider_catalogs(cfg, params)
+    elif action == "genre_search":
+        browse_by_genre(cfg, params)
     elif action == "trakt_progress":
         list_trakt_progress(cfg)
     elif action == "trakt_watchlist":
@@ -3113,9 +3089,7 @@ def main():
             trigger_kodi_widgets_refresh()
         close_handle(succeeded=False)
     elif action == "reborn_genres":
-        list_reborn_genres(cfg)
-    elif action == "aio_groups":
-        list_aio_groups(cfg, params)
+        list_reborn_genres(cfg, params)
     elif action == "catalog":
         list_catalog_items(cfg, params)
     elif action == "search":
