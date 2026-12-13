@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "manifest_url": "",
     "reborn_manifest_url": "",
     "ad_apikey": "",
-    "resolve_unrestricted": True,
+    "resolve_unrestricted": False,
     "show_filter_in_catalogs": False,
     "filter_empty_episodes": True,
     "trakt_client_id": "",
@@ -259,7 +259,7 @@ def load_config():
                 cfg["manifest_url"] = str(raw_pelis).strip()
                 cfg["reborn_manifest_url"] = str(raw_reborn).strip()
                 cfg["ad_apikey"] = str(raw_key).strip()
-                cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", True))
+                cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", False))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
                 cfg["filter_empty_episodes"] = bool(data.get("filter_empty_episodes", True))
                 cfg["trakt_client_id"] = str(data.get("trakt_client_id") or "").strip()
@@ -274,7 +274,7 @@ def save_config(cfg):
         "manifest_url": str(cfg.get("manifest_url") or "").strip(),
         "reborn_manifest_url": str(cfg.get("reborn_manifest_url") or "").strip(),
         "ad_apikey": str(cfg.get("ad_apikey") or "").strip(),
-        "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
+        "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", False)),
         "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
         "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
         "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
@@ -1254,41 +1254,12 @@ def configure_dialog(prompt_if_missing=False):
     if new_reborn_url is False:
         new_reborn_url = cfg["reborn_manifest_url"]
 
-    new_key = dialog.input(
-        "API Key de AllDebrid",
-        defaultt=cfg["ad_apikey"],
-        type=xbmcgui.INPUT_ALPHANUM,
-    )
-    if new_key is False:
-        new_key = cfg["ad_apikey"]
-
-    resolve_choice = dialog.yesno(
-        "AllDebrid",
-        "¿Resolver enlaces externos con AllDebrid si no son de PeLiS/Reborn?",
-        yeslabel="Sí",
-        nolabel="No",
-    )
-
-    show_filter_choice = dialog.yesno(
-        "Catálogos y Widgets",
-        "¿Mostrar carpeta de filtro por género dentro de los catálogos?",
-        yeslabel="Sí",
-        nolabel="No (más limpio en widgets)",
-    )
-
-    filter_eps_choice = dialog.yesno(
-        "Episodios y Series",
-        "¿Comprobar enlaces al entrar en temporada y ocultar capítulos sin enlaces?",
-        yeslabel="Sí",
-        nolabel="No (mostrar todos los emitidos)",
-    )
-
     cfg["manifest_url"] = str(new_pelis_url).strip()
     cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
-    cfg["ad_apikey"] = str(new_key).strip()
-    cfg["resolve_unrestricted"] = bool(resolve_choice)
-    cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
-    cfg["filter_empty_episodes"] = bool(filter_eps_choice)
+    cfg["ad_apikey"] = str(cfg.get("ad_apikey") or "").strip()
+    cfg["resolve_unrestricted"] = False
+    cfg["show_filter_in_catalogs"] = False
+    cfg["filter_empty_episodes"] = True
 
     if save_config(cfg):
         clear_manifest_cache()
@@ -1728,7 +1699,7 @@ def list_settings_menu(cfg):
     main_logo = str(pelis_manifest.get("logo") or reborn_manifest.get("logo") or "").strip()
 
     cfg_url = build_plugin_url({"action": "configure"})
-    li_cfg = xbmcgui.ListItem(label="URLs y API Key (PeLiS, Reborn, AllDebrid)")
+    li_cfg = xbmcgui.ListItem(label="URLs de manifiestos (PeLiS, Reborn)")
     if main_logo:
         li_cfg.setArt({"icon": main_logo, "thumb": main_logo})
     xbmcplugin.addDirectoryItem(HANDLE, cfg_url, li_cfg, isFolder=False)
