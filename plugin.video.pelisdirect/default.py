@@ -40,6 +40,7 @@ DEFAULT_CONFIG = {
     "ad_apikey": "",
     "resolve_unrestricted": True,
     "show_filter_in_catalogs": False,
+    "filter_empty_episodes": True,
     "trakt_client_id": "",
     "trakt_client_secret": "",
 }
@@ -58,6 +59,7 @@ REBORN_ROOT_IDS = {
 _ARTWORK_CACHE_MEM = None
 _TRAKT_WATCHED_MEM = None
 _TRAKT_PLAYBACK_MEM = None
+_EP_STREAM_MEM = {}
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -171,18 +173,22 @@ def parse_int_safe(val, default=-1):
     return default
 
 
-def is_aired_date(date_str):
+def parse_iso_date(date_str):
     ds = str(date_str or "").strip()
-    if not ds:
-        return True
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", ds[:10])
     if not m:
-        return True
+        return None
     try:
-        ep_date = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
-        return ep_date <= datetime.now().date()
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
     except Exception:
-        return True
+        return None
+
+
+def is_aired_date(date_str, require_valid_date=False):
+    dt = parse_iso_date(date_str)
+    if dt is None:
+        return not require_valid_date
+    return dt <= datetime.now().date()
 
 
 def load_config():
@@ -200,6 +206,7 @@ def load_config():
                 cfg["ad_apikey"] = str(raw_key).strip()
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", True))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
+                cfg["filter_empty_episodes"] = bool(data.get("filter_empty_episodes", True))
                 cfg["trakt_client_id"] = str(data.get("trakt_client_id") or "").strip()
                 cfg["trakt_client_secret"] = str(data.get("trakt_client_secret") or "").strip()
         except Exception as exc:
@@ -216,6 +223,7 @@ def save_config(cfg):
             "ad_apikey": str(cfg.get("ad_apikey") or "").strip(),
             "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
             "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
+            "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
             "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
             "trakt_client_secret": str(cfg.get("trakt_client_secret") or "").strip(),
         }
@@ -1065,9 +1073,11 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
                     if sn < 0:
                         continue
                     air_d = str(s_obj.get("air_date") or "").strip()
-                    if air_d and not is_aired_date(air_d):
+                    if not air_d or not is_aired_date(air_d, require_valid_date=True):
                         continue
                     ep_cnt = parse_int_safe(s_obj.get("episode_count"), default=0)
+                    if ep_cnt <= 0:
+                        continue
                     s_rate = 0.0
                     try:
                         s_rate = round(float(s_obj.get("vote_average") or 0.0), 1)
@@ -1244,11 +1254,19 @@ def configure_dialog(prompt_if_missing=False):
         nolabel="No (más limpio en widgets)",
     )
 
+    filter_eps_choice = dialog.yesno(
+        "Episodios y Series",
+        "¿Comprobar enlaces al entrar en temporada y ocultar capítulos sin enlaces?",
+        yeslabel="Sí",
+        nolabel="No (mostrar todos los emitidos)",
+    )
+
     cfg["manifest_url"] = str(new_pelis_url).strip()
     cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
     cfg["ad_apikey"] = str(new_key).strip()
     cfg["resolve_unrestricted"] = bool(resolve_choice)
     cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
+    cfg["filter_empty_episodes"] = bool(filter_eps_choice)
 
     if save_config(cfg):
         clear_manifest_cache()
@@ -1975,6 +1993,102 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
     return out
 
 
+def _episode_has_streams_fast(cfg, base_id, season_num, ep_num, timeout_sec=3.5):
+    clean_base = clean_val(base_id)
+    if not clean_base or season_num <= 0 or ep_num <= 0:
+        return False
+
+    cache_k = f"{clean_base}:{season_num}:{ep_num}"
+    now = time.time()
+    cached = _EP_STREAM_MEM.get(cache_k)
+    if isinstance(cached, tuple) and (now - cached[0]) < 1800:
+        return bool(cached[1])
+
+    ep_id = f"{clean_base}:{season_num}:{ep_num}"
+    endpoints = []
+    if cfg.get("manifest_url") and clean_base.startswith(("tt", "tmdb:")):
+        endpoints.append(build_stream_url(cfg["manifest_url"], "series", ep_id))
+    if cfg.get("reborn_manifest_url"):
+        endpoints.append(build_stream_url(cfg["reborn_manifest_url"], "series", ep_id))
+
+    has_any = False
+    for ep_url in endpoints:
+        try:
+            r = requests.get(ep_url, timeout=timeout_sec)
+            if r.ok:
+                js = r.json()
+                st = js.get("streams") if isinstance(js, dict) and isinstance(js.get("streams"), list) else []
+                if len(st) > 0:
+                    has_any = True
+                    break
+        except Exception:
+            pass
+
+    _EP_STREAM_MEM[cache_k] = (now, has_any)
+    return has_any
+
+
+def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, max_workers=12):
+    if not episodes or not cfg.get("filter_empty_episodes"):
+        return episodes
+    if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
+        return episodes
+
+    ep_nums = [parse_int_safe(ep.get("episode"), default=0) for ep in episodes]
+    results_by_num = {}
+
+    def _task(en):
+        if en <= 0:
+            return en, True
+        return en, _episode_has_streams_fast(cfg, base_id, season_num, en, timeout_sec=3.5)
+
+    unique_nums = [n for n in dict.fromkeys(ep_nums) if n > 0]
+    if not unique_nums:
+        return episodes
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_nums))) as pool:
+        for en, ok in pool.map(_task, unique_nums):
+            results_by_num[en] = ok
+
+    filtered = [
+        ep for ep in episodes
+        if results_by_num.get(parse_int_safe(ep.get("episode"), default=0), False)
+    ]
+    return filtered
+
+
+def _find_next_unwatched_episode(cfg, show_entry, imdb_val, tmdb_num):
+    watched = get_trakt_watched_sets(cfg)
+    seasons = show_entry.get("seasons") if isinstance(show_entry.get("seasons"), list) else []
+    watched_eps = set()
+    for s in seasons:
+        if not isinstance(s, dict):
+            continue
+        sn = parse_int_safe(s.get("number"), default=0)
+        if sn <= 0:
+            continue
+        for e in (s.get("episodes") if isinstance(s.get("episodes"), list) else []):
+            if isinstance(e, dict):
+                en = parse_int_safe(e.get("number"), default=0)
+                if en > 0:
+                    watched_eps.add((sn, en))
+
+    for (s_num, e_num) in list(watched_eps):
+        pass
+    for key_str in watched["episodes"]:
+        parts = key_str.split(":")
+        if len(parts) == 3 and parts[0] == imdb_val and parts[1].isdigit() and parts[2].isdigit():
+            watched_eps.add((int(parts[1]), int(parts[2])))
+        elif len(parts) == 4 and parts[0] == "tmdb" and parts[1] == tmdb_num and parts[2].isdigit() and parts[3].isdigit():
+            watched_eps.add((int(parts[2]), int(parts[3])))
+
+    if not watched_eps:
+        return 1, 1
+
+    max_s, max_e = max(watched_eps)
+    return max_s, max_e + 1
+
+
 def list_trakt_progress(cfg):
     if HANDLE < 0:
         return
@@ -1999,18 +2113,36 @@ def list_trakt_progress(cfg):
         imdb_val = str(ids.get("imdb") or "").strip()
         if tmdb_num or imdb_val:
             specs.append((tmdb_num, True, imdb_val))
-        raw_rows.append((sid, title, year, tmdb_num, imdb_val))
+        next_s, next_e = _find_next_unwatched_episode(cfg, entry, imdb_val, tmdb_num)
+        base_probe = imdb_val if imdb_val.startswith("tt") else (f"tmdb:{tmdb_num}" if tmdb_num else sid)
+        raw_rows.append((sid, title, year, tmdb_num, imdb_val, base_probe, next_s, next_e))
 
     summaries = fetch_tmdb_summaries_parallel(specs)
+
+    new_ep_flags = {}
+    if cfg.get("manifest_url") or cfg.get("reborn_manifest_url"):
+        def _probe_next(row):
+            s_id, _, _, _, _, b_probe, ns, ne = row
+            ok_next = _episode_has_streams_fast(cfg, b_probe, ns, ne, timeout_sec=3.0)
+            if not ok_next and ne > 1:
+                ok_next = _episode_has_streams_fast(cfg, b_probe, ns + 1, 1, timeout_sec=3.0)
+            return s_id, (ok_next, ns, ne)
+
+        with ThreadPoolExecutor(max_workers=min(10, max(1, len(raw_rows)))) as pool:
+            for s_id, info_tuple in pool.map(_probe_next, raw_rows):
+                new_ep_flags[s_id] = info_tuple
+
     metas = []
-    for sid, title, year, tmdb_num, imdb_val in raw_rows:
+    for sid, title, year, tmdb_num, imdb_val, _, _, _ in raw_rows:
         lk = tmdb_num or imdb_val
         t_sum = summaries.get((lk, True), {}) if lk else {}
         es_title = str(t_sum.get("title_es") or "").strip() or title
+        has_new, ns, ne = new_ep_flags.get(sid, (False, 1, 1))
+        display_name = f"{es_title} · [NUEVO {ns}x{ne:02d}]" if has_new else es_title
         metas.append({
             "id": sid,
             "type": "series",
-            "name": es_title,
+            "name": display_name,
             "tmdb_id": tmdb_num,
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
@@ -2258,7 +2390,9 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         item_id = str(meta.get("id") or "").strip()
         item_type = str(meta.get("type") or default_type).strip().lower()
         t_info = tmdb_by_idx.get(idx) if isinstance(tmdb_by_idx.get(idx), dict) else {}
-        title = str(t_info.get("title_es") or meta.get("name") or meta.get("title") or "Sin título").strip()
+        base_title = str(t_info.get("title_es") or meta.get("name") or meta.get("title") or "Sin título").strip()
+        raw_meta_name = str(meta.get("name") or "").strip()
+        title = raw_meta_name if ("· [NUEVO " in raw_meta_name) else base_title
         if not item_id:
             continue
 
@@ -2284,10 +2418,12 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
                     duration_sec=duration_sec,
                 )
 
+        meta_for_item = dict(meta)
+        meta_for_item["name"] = title
         li = xbmcgui.ListItem(label=title)
         apply_meta_artwork_and_info(
             li,
-            meta,
+            meta_for_item,
             default_mediatype="tvshow" if is_series else "movie",
             clearlogo_url=clearlogo_url,
             is_watched=watched_flag,
@@ -2296,20 +2432,20 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         )
 
         if is_series:
-            add_trakt_context_menu(li, media_id=item_id, media_type="series", title=title)
+            add_trakt_context_menu(li, media_id=item_id, media_type="series", title=base_title)
             target_url = build_plugin_url({
                 "action": "seasons",
                 "source": source,
                 "meta_type": item_type,
                 "series_id": item_id,
-                "title": title,
+                "title": base_title,
                 "poster": poster_url,
                 "background": bg_url,
                 "clearlogo": clearlogo_url,
             })
             xbmcplugin.addDirectoryItem(HANDLE, target_url, li, isFolder=True)
         else:
-            add_trakt_context_menu(li, media_id=item_id, media_type="movie", title=title)
+            add_trakt_context_menu(li, media_id=item_id, media_type="movie", title=base_title)
             li.setProperty("IsPlayable", "true")
             target_url = build_plugin_url({
                 "action": "play",
@@ -2317,7 +2453,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
                 "meta_type": item_type,
                 "media_type": "movie",
                 "media_id": item_id,
-                "title": title,
+                "title": base_title,
                 "duration_sec": str(duration_sec) if duration_sec > 0 else "",
                 "poster": poster_url,
                 "background": bg_url,
@@ -2534,7 +2670,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
                 continue
             sn = parse_int_safe(s.get("season_number"), default=-1)
             air_d = str(s.get("air_date") or "").strip()
-            if sn >= 0 and (not air_d or is_aired_date(air_d)):
+            if sn >= 0 and air_d and is_aired_date(air_d, require_valid_date=True):
                 s_nums.append(sn)
 
         def _fetch_season(sn):
@@ -2552,7 +2688,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
                             continue
                         en = parse_int_safe(e.get("episode_number"), default=0)
                         air_e = str(e.get("air_date") or "").strip()
-                        if en > 0 and (not air_e or is_aired_date(air_e)):
+                        if en > 0 and air_e and is_aired_date(air_e, require_valid_date=True):
                             ep_rate = 0.0
                             try:
                                 ep_rate = round(float(e.get("vote_average") or 0.0), 1)
@@ -2734,7 +2870,7 @@ def list_series_seasons(cfg, params):
 
         pelis_base_id = extract_pelis_compatible_id(meta, fallback_id=series_id)
 
-        season_ep_counts = {}
+        aired_season_eps = {}
         season_dates = {}
         for v in videos:
             if not isinstance(v, dict):
@@ -2742,34 +2878,47 @@ def list_series_seasons(cfg, params):
             sn = parse_int_safe(v.get("season"), default=-1)
             if sn < 0:
                 continue
-            season_ep_counts[sn] = season_ep_counts.get(sn, 0) + 1
             rel_d = str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip()
+            if not is_aired_date(rel_d, require_valid_date=False):
+                continue
+            aired_season_eps[sn] = aired_season_eps.get(sn, 0) + 1
             if rel_d and sn not in season_dates:
                 season_dates[sn] = rel_d
+
+        valid_seasons = set()
+        for sn, cnt in aired_season_eps.items():
+            if cnt > 0:
+                s_info = seasons_meta.get(str(sn)) if isinstance(seasons_meta.get(str(sn)), dict) else {}
+                s_air = str(s_info.get("air_date") or season_dates.get(sn) or "").strip()
+                if not s_air or is_aired_date(s_air, require_valid_date=True):
+                    valid_seasons.add(sn)
 
         for k_str, s_info in seasons_meta.items():
             sn = parse_int_safe(k_str, default=-1)
             if sn < 0 or not isinstance(s_info, dict):
                 continue
-            if sn not in season_ep_counts:
-                season_ep_counts[sn] = parse_int_safe(s_info.get("episode_count"), default=0)
-            if s_info.get("air_date"):
-                season_dates[sn] = str(s_info["air_date"]).strip()
+            s_air = str(s_info.get("air_date") or "").strip()
+            ep_cnt = parse_int_safe(s_info.get("episode_count"), default=0)
+            if s_air and is_aired_date(s_air, require_valid_date=True) and ep_cnt > 0:
+                valid_seasons.add(sn)
+                if sn not in aired_season_eps:
+                    aired_season_eps[sn] = ep_cnt
+                season_dates[sn] = s_air
 
-        positive_seasons = sorted(sn for sn in season_ep_counts.keys() if sn > 0)
+        positive_seasons = sorted(sn for sn in valid_seasons if sn > 0)
         seasons_found = positive_seasons if positive_seasons else (
-            [0] if 0 in season_ep_counts else []
+            [0] if 0 in valid_seasons else []
         )
 
         if not seasons_found:
-            notify(ADDON_NAME, "No se encontraron temporadas para esta serie", xbmcgui.NOTIFICATION_INFO)
+            notify(ADDON_NAME, "No se encontraron temporadas estrenadas", xbmcgui.NOTIFICATION_INFO)
             close_handle(succeeded=False)
             return
 
         for s_num in seasons_found:
             s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
             air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()
-            ep_total = season_ep_counts.get(s_num) or parse_int_safe(s_info.get("episode_count"), default=0)
+            ep_total = aired_season_eps.get(s_num) or parse_int_safe(s_info.get("episode_count"), default=0)
             s_rating = float(s_info.get("rating") or 0.0) or show_rating
             s_poster = str(s_info.get("poster") or poster).strip()
 
@@ -2813,7 +2962,7 @@ def list_series_seasons(cfg, params):
             xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
 
         xbmcplugin.setContent(HANDLE, "seasons")
-        close_handle(succeeded=True, cache_to_disc=True)
+        close_handle(succeeded=True, cache_to_disc=False)
     except Exception as exc:
         log(f"Error listando temporadas de serie: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al cargar las temporadas", xbmcgui.NOTIFICATION_ERROR)
@@ -2865,12 +3014,20 @@ def list_season_episodes(cfg, params):
             v for v in videos
             if isinstance(v, dict)
             and parse_int_safe(v.get("season"), default=-1) == target_season
-            and is_aired_date(v.get("released") or v.get("firstAired") or v.get("air_date") or "")
+            and is_aired_date(v.get("released") or v.get("firstAired") or v.get("air_date") or "", require_valid_date=False)
         ]
         episodes.sort(key=lambda v: parse_int_safe(v.get("episode"), default=0))
 
+        episodes = filter_episodes_with_streams_parallel(
+            cfg,
+            base_id=resolved_base_id or series_id,
+            episodes=episodes,
+            season_num=target_season,
+            max_workers=12,
+        )
+
         if not episodes:
-            notify(ADDON_NAME, "No se encontraron episodios en esta temporada", xbmcgui.NOTIFICATION_INFO)
+            notify(ADDON_NAME, "No hay episodios con enlaces en esta temporada", xbmcgui.NOTIFICATION_INFO)
             close_handle(succeeded=False)
             return
 
@@ -3002,7 +3159,7 @@ def list_season_episodes(cfg, params):
             xbmcplugin.addDirectoryItem(HANDLE, play_url, li, isFolder=False)
 
         xbmcplugin.setContent(HANDLE, "episodes")
-        close_handle(succeeded=True, cache_to_disc=True)
+        close_handle(succeeded=True, cache_to_disc=False)
     except Exception as exc:
         log(f"Error listando episodios de temporada: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al cargar los episodios", xbmcgui.NOTIFICATION_ERROR)
