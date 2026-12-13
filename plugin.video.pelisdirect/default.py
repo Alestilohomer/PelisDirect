@@ -17,7 +17,7 @@ ADDON_ID = "plugin.video.pelisdirect"
 ADDON_NAME = "PelisDirect"
 ADDON_URL = sys.argv[0] if len(sys.argv) > 0 and sys.argv[0] else f"plugin://{ADDON_ID}/"
 HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].lstrip("-").isdigit() else -1
-TIMEOUT = 20
+TIMEOUT = 15
 MANIFEST_CACHE_TTL = 3600
 ARTWORK_CACHE_TTL = 86400 * 7
 TRAKT_API_URL = "https://api.trakt.tv"
@@ -871,7 +871,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
         resp = requests.get(
             f"https://api.themoviedb.org/3/find/{clean_imdb}",
             params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"},
-            timeout=5,
+            timeout=3.5,
         )
         if resp.ok:
             data = resp.json()
@@ -888,7 +888,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
 
 
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
-    """Obtiene y cachea desde TMDb: clearlogo, poster, background, rating, year y runtime_sec."""
+    """Obtiene y cachea desde TMDb en una sola petición: clearlogo, poster, background, rating, year y runtime_sec."""
     clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
     resolved_from_imdb = False
     if not clean_id and imdb_id:
@@ -934,8 +934,13 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     try:
         resp_d = requests.get(
             f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
-            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
-            timeout=6,
+            params={
+                "api_key": TMDB_PUBLIC_API_KEY,
+                "language": "es-ES",
+                "append_to_response": "images",
+                "include_image_language": "es,en,null",
+            },
+            timeout=4.0,
         )
         if resp_d.ok:
             d_json = resp_d.json()
@@ -969,21 +974,9 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
                 mins = int(d_json.get("runtime") or 0)
             if mins > 0:
                 runtime_sec = mins * 60
-            dirty = True
-    except Exception as exc:
-        log(f"Error obteniendo detalle TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
 
-    try:
-        resp_img = requests.get(
-            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}/images",
-            params={
-                "api_key": TMDB_PUBLIC_API_KEY,
-                "include_image_language": "es,en,null",
-            },
-            timeout=5,
-        )
-        if resp_img.ok:
-            logos = resp_img.json().get("logos") or []
+            imgs = d_json.get("images") if isinstance(d_json.get("images"), dict) else {}
+            logos = imgs.get("logos") if isinstance(imgs.get("logos"), list) else []
             picked_path = ""
             for lang_pref in ("es", "en", None):
                 for lg in logos:
@@ -997,7 +990,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
             logo_url = f"https://image.tmdb.org/t/p/w500{picked_path}" if picked_path else ""
             dirty = True
     except Exception as exc:
-        log(f"Error obteniendo clearlogo TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
+        log(f"Error obteniendo datos TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
 
     result = {
         "clearlogo": logo_url,
@@ -1022,7 +1015,7 @@ def fetch_tmdb_clearlogo(tmdb_id, is_series=False):
     return str(info.get("clearlogo") or "").strip(), dirty
 
 
-def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=8):
+def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
     if not isinstance(metas, list) or not metas:
         return {}
 
@@ -1373,6 +1366,15 @@ def extract_duration_seconds(meta_obj):
     return 0
 
 
+def sanitize_plot_text(raw_plot):
+    txt = str(raw_plot or "").strip()
+    if not txt:
+        return ""
+    txt = re.sub(r"^\s*\d+\s*h\s*\d*\s*m(?:in)?\s*[·|•-]*\s*", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"^\s*\d+\s*min(?:utos)?\s*[·|•-]*\s*", "", txt, flags=re.IGNORECASE)
+    return txt.strip()
+
+
 def extract_rating_value(meta_obj):
     if not isinstance(meta_obj, dict):
         return 0.0
@@ -1412,13 +1414,15 @@ def apply_meta_artwork_and_info(
     t_info = tmdb_info if isinstance(tmdb_info, dict) else {}
 
     title = str(meta_obj.get("name") or meta_obj.get("title") or "").strip()
-    plot = str(meta_obj.get("description") or meta_obj.get("overview") or "").strip()
+    plot = sanitize_plot_text(meta_obj.get("description") or meta_obj.get("overview") or "")
 
     year_val = int(t_info.get("year") or 0) or extract_year_value(meta_obj)
     rating_val = float(t_info.get("rating") or 0.0) or extract_rating_value(meta_obj)
     duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta_obj)
 
     genres = meta_obj.get("genres") if isinstance(meta_obj.get("genres"), list) else []
+    if not genres and isinstance(meta_obj.get("genre"), list):
+        genres = meta_obj.get("genre")
     clean_genres = [str(g).strip() for g in genres if str(g).strip()]
 
     info_tag = list_item.getVideoInfoTag()
@@ -1453,6 +1457,7 @@ def apply_meta_artwork_and_info(
                 "ResumeTime": str(int(round(res_sec))),
                 "TotalTime": str(int(round(tot_sec))),
                 "PercentPlayed": str(int(round(pct))),
+                "percentplayed": str(int(round(pct))),
                 "IsResumable": "true",
             })
         except Exception:
@@ -1795,37 +1800,17 @@ def extract_best_trakt_id(ids_obj):
 
 
 def fetch_tmdb_summary(tmdb_id, is_series=False):
-    clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
-    if not clean_id:
+    info, _ = fetch_tmdb_full_meta(tmdb_id, is_series=is_series)
+    if not info:
         return {}
-    ep_type = "tv" if is_series else "movie"
-    try:
-        resp = requests.get(
-            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
-            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
-            timeout=6,
-        )
-        if resp.ok:
-            d = resp.json()
-            p_path = d.get("poster_path") or ""
-            b_path = d.get("backdrop_path") or ""
-            yr = str(d.get("release_date") or d.get("first_air_date") or "")[:4]
-            rt = d.get("runtime")
-            if is_series and not rt:
-                ep_rt = d.get("episode_run_time")
-                if isinstance(ep_rt, list) and ep_rt:
-                    rt = ep_rt[0]
-            return {
-                "poster": f"https://image.tmdb.org/t/p/w500{p_path}" if p_path else "",
-                "background": f"https://image.tmdb.org/t/p/w1280{b_path}" if b_path else "",
-                "description": d.get("overview") or "",
-                "year": yr,
-                "runtime": str(rt or ""),
-                "rating": str(d.get("vote_average") or ""),
-            }
-    except Exception:
-        pass
-    return {}
+    return {
+        "poster": info.get("poster") or "",
+        "background": info.get("background") or "",
+        "description": "",
+        "year": str(info.get("year") or "") if info.get("year") else "",
+        "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "",
+        "rating": str(info.get("rating") or "") if info.get("rating") else "",
+    }
 
 
 def list_trakt_progress(cfg):
@@ -2440,7 +2425,7 @@ def list_season_episodes(cfg, params):
         else:
             ep_id = raw_ep_id or f"{series_id}:{target_season}:{ep_num}"
 
-        overview = str(ep.get("overview") or "").strip()
+        overview = sanitize_plot_text(ep.get("overview") or "")
         thumb = str(ep.get("thumbnail") or poster or background).strip()
         duration_sec = extract_duration_seconds(ep) or default_ep_duration
         ep_watched = is_item_watched_in_trakt(
@@ -2499,6 +2484,7 @@ def list_season_episodes(cfg, params):
                     "ResumeTime": str(int(round(res_sec))),
                     "TotalTime": str(int(round(tot_sec))),
                     "PercentPlayed": str(int(round(pct))),
+                    "percentplayed": str(int(round(pct))),
                     "IsResumable": "true",
                 })
             except Exception:
