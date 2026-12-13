@@ -81,7 +81,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=0):
+def trigger_kodi_widgets_refresh(delay_ms=400):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -760,6 +760,8 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
             notify(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO)
         return True
     return False
+
+
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
         xbmc.sleep(2500)
@@ -3738,7 +3740,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=0)
+            trigger_kodi_widgets_refresh(delay_ms=400)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
