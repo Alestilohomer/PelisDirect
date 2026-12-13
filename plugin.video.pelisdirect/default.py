@@ -81,7 +81,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=400):
+def trigger_kodi_widgets_refresh(delay_ms=300):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -753,7 +753,6 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
                 season=season,
                 episode=episode,
             )
-        get_trakt_watched_sets(cfg)
         if not silent:
             label = title or media_id
             msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
@@ -3740,7 +3739,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=400)
+            trigger_kodi_widgets_refresh(delay_ms=300)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
