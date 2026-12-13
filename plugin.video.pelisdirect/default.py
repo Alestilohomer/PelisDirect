@@ -14,6 +14,11 @@ import xbmcgui
 import xbmcplugin
 import xbmcvfs
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 ADDON_ID = "plugin.video.pelisdirect"
 ADDON_NAME = "PelisDirect"
 ADDON_URL = sys.argv[0] if len(sys.argv) > 0 and sys.argv[0] else f"plugin://{ADDON_ID}/"
@@ -79,6 +84,48 @@ def close_handle(succeeded=False, cache_to_disc=False):
             xbmcplugin.endOfDirectory(HANDLE, succeeded=succeeded, cacheToDisc=cache_to_disc)
         except Exception:
             pass
+
+
+def _atomic_write_json(target_path, data):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    lock_path = f"{target_path}.lock"
+    tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+
+    lock_fd = None
+    try:
+        lock_fd = open(lock_path, "a+", encoding="utf-8")
+        if fcntl is not None:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+
+        os.replace(tmp_path, target_path)
+        return True
+    except Exception as exc:
+        log(f"Error escribiendo JSON atómico '{target_path}': {exc}", xbmc.LOGWARNING)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False
+    finally:
+        if lock_fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_fd.close()
+            except Exception:
+                pass
 
 
 def trigger_kodi_widgets_refresh(delay_ms=200, reload_skin=False):
@@ -223,24 +270,17 @@ def load_config():
 
 
 def save_config(cfg):
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        clean_cfg = {
-            "manifest_url": str(cfg.get("manifest_url") or "").strip(),
-            "reborn_manifest_url": str(cfg.get("reborn_manifest_url") or "").strip(),
-            "ad_apikey": str(cfg.get("ad_apikey") or "").strip(),
-            "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
-            "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
-            "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
-            "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
-            "trakt_client_secret": str(cfg.get("trakt_client_secret") or "").strip(),
-        }
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(clean_cfg, f, indent=4, ensure_ascii=False)
-        return True
-    except Exception as exc:
-        log(f"Error guardando config.json: {exc}", xbmc.LOGERROR)
-        return False
+    clean_cfg = {
+        "manifest_url": str(cfg.get("manifest_url") or "").strip(),
+        "reborn_manifest_url": str(cfg.get("reborn_manifest_url") or "").strip(),
+        "ad_apikey": str(cfg.get("ad_apikey") or "").strip(),
+        "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
+        "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
+        "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
+        "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
+        "trakt_client_secret": str(cfg.get("trakt_client_secret") or "").strip(),
+    }
+    return _atomic_write_json(CONFIG_PATH, clean_cfg)
 
 
 def get_effective_trakt_client_id(cfg):
@@ -261,14 +301,7 @@ def load_trakt_auth():
 
 
 def save_trakt_auth(auth_data):
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(TRAKT_AUTH_PATH, "w", encoding="utf-8") as f:
-            json.dump(auth_data, f, indent=4, ensure_ascii=False)
-        return True
-    except Exception as exc:
-        log(f"Error guardando trakt_auth.json: {exc}", xbmc.LOGERROR)
-        return False
+    return _atomic_write_json(TRAKT_AUTH_PATH, auth_data if isinstance(auth_data, dict) else {})
 
 
 def refresh_trakt_token_if_needed(cfg, auth):
@@ -839,13 +872,9 @@ def load_artwork_cache():
 
 def save_artwork_cache(cache_dict):
     global _ARTWORK_CACHE_MEM
-    _ARTWORK_CACHE_MEM = cache_dict
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(ARTWORK_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache_dict, f, ensure_ascii=False)
-    except Exception as exc:
-        log(f"Error guardando artwork_cache.json: {exc}", xbmc.LOGWARNING)
+    if isinstance(cache_dict, dict):
+        _ARTWORK_CACHE_MEM = cache_dict
+    _atomic_write_json(ARTWORK_CACHE_PATH, _ARTWORK_CACHE_MEM if isinstance(_ARTWORK_CACHE_MEM, dict) else {})
 
 
 def extract_tmdb_id(meta_obj):
@@ -1292,12 +1321,7 @@ def load_cache_store():
 
 
 def save_cache_store(store):
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(MANIFEST_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(store, f, ensure_ascii=False)
-    except Exception as exc:
-        log(f"Error guardando caché de manifests: {exc}", xbmc.LOGWARNING)
+    _atomic_write_json(MANIFEST_CACHE_PATH, store if isinstance(store, dict) else {})
 
 
 def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
