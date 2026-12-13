@@ -32,7 +32,6 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 MANIFEST_CACHE_PATH = os.path.join(DATA_DIR, "manifest_cache.json")
 ARTWORK_CACHE_PATH = os.path.join(DATA_DIR, "artwork_cache.json")
 TRAKT_AUTH_PATH = os.path.join(DATA_DIR, "trakt_auth.json")
-TRAKT_WATCHED_LOCAL_PATH = os.path.join(DATA_DIR, "trakt_watched_local.json")
 KODI_LOG_PATH = os.path.join(xbmcvfs.translatePath("special://logpath/"), "kodi.log")
 
 DEFAULT_CONFIG = {
@@ -42,7 +41,6 @@ DEFAULT_CONFIG = {
     "resolve_unrestricted": True,
     "show_filter_in_catalogs": False,
     "filter_empty_episodes": True,
-    "reload_skin_on_watched": False,
     "trakt_client_id": "",
     "trakt_client_secret": "",
 }
@@ -83,24 +81,13 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def get_widget_revision_token():
-    try:
-        val = str(xbmcgui.Window(10000).getProperty("PelisDirect.Widgets.Reload") or "").strip()
-        if val:
-            return val
-    except Exception:
-        pass
-    return str(int(time.time()))
-
-
-def trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False):
+def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
         try:
             win = xbmcgui.Window(10000)
             ts = str(int(time.time() * 1000))
-            win.setProperty("PelisDirect.Widgets.Reload", ts)
             win.setProperty("Widgets.Reload", ts)
             win.setProperty("TMDbHelper.Widgets.Reload", ts)
         except Exception:
@@ -167,11 +154,8 @@ def abort_resolved_play_silently(poster="", background="", clearlogo=""):
         pass
 
 
-def build_plugin_url(query_params, bust_widget_cache=False):
-    raw = dict(query_params or {})
-    if bust_widget_cache:
-        raw["w_rev"] = get_widget_revision_token()
-    clean_params = {k: str(v) for k, v in raw.items() if v is not None and str(v) != ""}
+def build_plugin_url(query_params):
+    clean_params = {k: str(v) for k, v in query_params.items() if v is not None and str(v) != ""}
     if not clean_params:
         return ADDON_URL
     return f"{ADDON_URL}?{urllib.parse.urlencode(clean_params)}"
@@ -237,7 +221,6 @@ def load_config():
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", True))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
                 cfg["filter_empty_episodes"] = bool(data.get("filter_empty_episodes", True))
-                cfg["reload_skin_on_watched"] = bool(data.get("reload_skin_on_watched", False))
                 cfg["trakt_client_id"] = str(data.get("trakt_client_id") or "").strip()
                 cfg["trakt_client_secret"] = str(data.get("trakt_client_secret") or "").strip()
         except Exception as exc:
@@ -255,7 +238,6 @@ def save_config(cfg):
             "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
             "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
             "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
-            "reload_skin_on_watched": bool(cfg.get("reload_skin_on_watched", False)),
             "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
             "trakt_client_secret": str(cfg.get("trakt_client_secret") or "").strip(),
         }
@@ -379,95 +361,20 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
         return None
 
 
-def _load_local_watched_state():
-    empty = {"movie_imdb": [], "movie_tmdb": [], "episodes": []}
-    if not os.path.exists(TRAKT_WATCHED_LOCAL_PATH):
-        return empty
-    try:
-        with open(TRAKT_WATCHED_LOCAL_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return {
-                "movie_imdb": [str(x).strip() for x in (data.get("movie_imdb") or []) if str(x).strip()],
-                "movie_tmdb": [str(x).strip() for x in (data.get("movie_tmdb") or []) if str(x).strip()],
-                "episodes": [str(x).strip() for x in (data.get("episodes") or []) if str(x).strip()],
-            }
-    except Exception:
-        pass
-    return empty
-
-
-def _update_local_watched_state(mark_watched, media_id="", media_type="movie", season="", episode=""):
-    info = parse_media_identifiers(media_id=media_id, media_type=media_type, season=season, episode=episode)
-    ids = info.get("ids") if isinstance(info.get("ids"), dict) else {}
-    imdb = str(ids.get("imdb") or "").strip()
-    tmdb = str(ids.get("tmdb") or "").strip()
-    s_num = int(info.get("season") or 0)
-    e_num = int(info.get("episode") or 0)
-
-    state = _load_local_watched_state()
-    m_imdb = set(state["movie_imdb"])
-    m_tmdb = set(state["movie_tmdb"])
-    eps = set(state["episodes"])
-
-    if info.get("is_series") and s_num > 0 and e_num > 0:
-        keys = []
-        if imdb:
-            keys.append(f"{imdb}:{s_num}:{e_num}")
-        if tmdb:
-            keys.append(f"tmdb:{tmdb}:{s_num}:{e_num}")
-        for k in keys:
-            if mark_watched:
-                eps.add(k)
-            else:
-                eps.discard(k)
-    else:
-        if imdb:
-            if mark_watched:
-                m_imdb.add(imdb)
-            else:
-                m_imdb.discard(imdb)
-        if tmdb:
-            if mark_watched:
-                m_tmdb.add(tmdb)
-            else:
-                m_tmdb.discard(tmdb)
-
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(TRAKT_WATCHED_LOCAL_PATH, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "movie_imdb": sorted(m_imdb),
-                    "movie_tmdb": sorted(m_tmdb),
-                    "episodes": sorted(eps),
-                },
-                f,
-                ensure_ascii=False,
-            )
-    except Exception as exc:
-        log(f"Error guardando trakt_watched_local.json: {exc}", xbmc.LOGWARNING)
-
-
 def get_trakt_watched_sets(cfg):
-    """Consulta en memoria los IDs vistos en Trakt (películas y episodios) combinados con el estado local."""
+    """Consulta en memoria los IDs vistos en Trakt (películas y episodios) sin guardar caché en disco."""
     global _TRAKT_WATCHED_MEM
     if isinstance(_TRAKT_WATCHED_MEM, dict):
         return _TRAKT_WATCHED_MEM
 
-    local_st = _load_local_watched_state()
-    empty_sets = {
-        "movie_imdb": set(local_st["movie_imdb"]),
-        "movie_tmdb": set(local_st["movie_tmdb"]),
-        "episodes": set(local_st["episodes"]),
-    }
+    empty_sets = {"movie_imdb": set(), "movie_tmdb": set(), "episodes": set()}
     if not get_trakt_access_token(cfg, notify_missing=False):
         _TRAKT_WATCHED_MEM = empty_sets
         return _TRAKT_WATCHED_MEM
 
-    movie_imdb = set(local_st["movie_imdb"])
-    movie_tmdb = set(local_st["movie_tmdb"])
-    episodes_set = set(local_st["episodes"])
+    movie_imdb = set()
+    movie_tmdb = set()
+    episodes_set = set()
 
     movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False)
     if isinstance(movies_data, list):
@@ -831,13 +738,6 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     endpoint = "/sync/history" if mark_watched else "/sync/history/remove"
     res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
     if res is not None:
-        _update_local_watched_state(
-            mark_watched=mark_watched,
-            media_id=media_id,
-            media_type=media_type,
-            season=season,
-            episode=episode,
-        )
         _TRAKT_WATCHED_MEM = None
         _TRAKT_PLAYBACK_MEM = None
         if not silent:
@@ -3825,7 +3725,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=bool(cfg.get("reload_skin_on_watched", False)))
+            trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=True)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
