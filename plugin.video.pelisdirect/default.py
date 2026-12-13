@@ -888,7 +888,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
 
 
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
-    """Obtiene y cachea desde TMDb en una sola petición: clearlogo, poster, background, rating, year y runtime_sec."""
+    """Obtiene y cachea desde TMDb en una sola petición: clearlogo, poster, background, rating, year, runtime_sec y genres."""
     clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
     resolved_from_imdb = False
     if not clean_id and imdb_id:
@@ -911,6 +911,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
         and "rating" in entry
         and "year" in entry
         and "runtime_sec" in entry
+        and "genres" in entry
     )
 
     if is_fresh and has_full:
@@ -921,6 +922,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
             "rating": float(entry.get("rating") or 0.0),
             "year": int(entry.get("year") or 0),
             "runtime_sec": int(entry.get("runtime_sec") or 0),
+            "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
         }, resolved_from_imdb
 
     logo_url = str(entry.get("clearlogo") or "").strip()
@@ -929,6 +931,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     rating_val = float(entry.get("rating") or 0.0)
     year_val = int(entry.get("year") or 0)
     runtime_sec = int(entry.get("runtime_sec") or 0)
+    genres_list = entry.get("genres") if isinstance(entry.get("genres"), list) else []
     dirty = resolved_from_imdb
 
     try:
@@ -962,6 +965,15 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
             m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", date_str)
             if m_yr:
                 year_val = int(m_yr.group(1))
+
+            raw_genres = d_json.get("genres") if isinstance(d_json.get("genres"), list) else []
+            parsed_genres = [
+                str(g.get("name") or "").strip()
+                for g in raw_genres
+                if isinstance(g, dict) and str(g.get("name") or "").strip()
+            ]
+            if parsed_genres:
+                genres_list = parsed_genres
 
             mins = 0
             if is_series:
@@ -999,6 +1011,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
         "rating": rating_val,
         "year": year_val,
         "runtime_sec": runtime_sec,
+        "genres": genres_list,
     }
 
     if dirty:
@@ -1046,7 +1059,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
             cache_key = f"{ep_type}:{tmdb_id}"
             entry = cache.get(cache_key)
             if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL:
-                if "rating" in entry and "runtime_sec" in entry and "poster" in entry:
+                if "rating" in entry and "runtime_sec" in entry and "poster" in entry and "genres" in entry:
                     enriched_by_idx[idx] = {
                         "clearlogo": str(entry.get("clearlogo") or "").strip(),
                         "poster": str(entry.get("poster") or "").strip(),
@@ -1054,6 +1067,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
                         "rating": float(entry.get("rating") or 0.0),
                         "year": int(entry.get("year") or 0),
                         "runtime_sec": int(entry.get("runtime_sec") or 0),
+                        "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
                     }
                     continue
 
@@ -1423,7 +1437,11 @@ def apply_meta_artwork_and_info(
     genres = meta_obj.get("genres") if isinstance(meta_obj.get("genres"), list) else []
     if not genres and isinstance(meta_obj.get("genre"), list):
         genres = meta_obj.get("genre")
+    if not genres and isinstance(t_info.get("genres"), list):
+        genres = t_info.get("genres")
     clean_genres = [str(g).strip() for g in genres if str(g).strip()]
+    if clean_genres:
+        list_item.setLabel2(" / ".join(clean_genres[:3]))
 
     info_tag = list_item.getVideoInfoTag()
     if title:
