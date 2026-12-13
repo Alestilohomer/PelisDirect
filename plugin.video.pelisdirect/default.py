@@ -2279,14 +2279,15 @@ def list_catalog_items(cfg, params):
     metas = payload.get("metas") if isinstance(payload.get("metas"), list) else []
     if sort_recent and metas:
         tmdb_tmp = enrich_metas_with_tmdb(metas, default_type=media_type)
-        metas = list(metas)
-        metas.sort(
+        ordered_pairs = sorted(
+            enumerate(metas),
             key=lambda pair: (
                 int((tmdb_tmp.get(pair[0]) or {}).get("year") or 0) or extract_year_value(pair[1]),
                 -pair[0],
-            )
-            for pair in enumerate(metas)
+            ),
+            reverse=True,
         )
+        metas = [item for _, item in ordered_pairs]
 
     rendered_count = render_metas_directory(cfg, metas, default_type=media_type, source=source)
 
