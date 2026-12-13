@@ -41,6 +41,7 @@ DEFAULT_CONFIG = {
     "resolve_unrestricted": True,
     "show_filter_in_catalogs": False,
     "filter_empty_episodes": True,
+    "reload_skin_on_watched": False,
     "trakt_client_id": "",
     "trakt_client_secret": "",
 }
@@ -81,7 +82,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=300):
+def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -96,8 +97,14 @@ def trigger_kodi_widgets_refresh(delay_ms=300):
             xbmc.executebuiltin("Container.Refresh")
         except Exception:
             pass
+        if reload_skin:
+            try:
+                xbmc.sleep(250)
+                xbmc.executebuiltin("ReloadSkin()")
+            except Exception:
+                pass
 
-    if delay_ms > 0:
+    if delay_ms > 0 or reload_skin:
         threading.Thread(target=_do_refresh, daemon=True).start()
     else:
         _do_refresh()
@@ -215,6 +222,7 @@ def load_config():
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", True))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
                 cfg["filter_empty_episodes"] = bool(data.get("filter_empty_episodes", True))
+                cfg["reload_skin_on_watched"] = bool(data.get("reload_skin_on_watched", False))
                 cfg["trakt_client_id"] = str(data.get("trakt_client_id") or "").strip()
                 cfg["trakt_client_secret"] = str(data.get("trakt_client_secret") or "").strip()
         except Exception as exc:
@@ -232,6 +240,7 @@ def save_config(cfg):
             "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", True)),
             "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
             "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
+            "reload_skin_on_watched": bool(cfg.get("reload_skin_on_watched", False)),
             "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
             "trakt_client_secret": str(cfg.get("trakt_client_secret") or "").strip(),
         }
@@ -758,6 +767,9 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
             msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
             notify(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO)
         return True
+
+    if not silent:
+        notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
     return False
 
 
@@ -809,7 +821,7 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                 silent=True,
             )
             if ok:
-                trigger_kodi_widgets_refresh(delay_ms=250)
+                trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
         elif last_progress >= 0.01:
             pct = last_progress * 100.0
             log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
@@ -823,7 +835,7 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                 episode=episode,
             )
             if ok_pb:
-                trigger_kodi_widgets_refresh(delay_ms=250)
+                trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -1270,12 +1282,20 @@ def configure_dialog(prompt_if_missing=False):
         nolabel="No (mostrar todos los emitidos)",
     )
 
+    reload_skin_choice = dialog.yesno(
+        "Indicador de visto",
+        "¿Recargar la skin al marcar o quitar visto en Trakt para que salga el icono?",
+        yeslabel="Sí",
+        nolabel="No",
+    )
+
     cfg["manifest_url"] = str(new_pelis_url).strip()
     cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
     cfg["ad_apikey"] = str(new_key).strip()
     cfg["resolve_unrestricted"] = bool(resolve_choice)
     cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
     cfg["filter_empty_episodes"] = bool(filter_eps_choice)
+    cfg["reload_skin_on_watched"] = bool(reload_skin_choice)
 
     if save_config(cfg):
         clear_manifest_cache()
@@ -3739,7 +3759,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=300)
+            trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=bool(cfg.get("reload_skin_on_watched", False)))
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
