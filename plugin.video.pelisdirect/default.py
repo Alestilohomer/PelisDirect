@@ -83,6 +83,16 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
+def get_widget_revision_token():
+    try:
+        val = str(xbmcgui.Window(10000).getProperty("PelisDirect.Widgets.Reload") or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return str(int(time.time()))
+
+
 def trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
@@ -90,6 +100,7 @@ def trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False):
         try:
             win = xbmcgui.Window(10000)
             ts = str(int(time.time() * 1000))
+            win.setProperty("PelisDirect.Widgets.Reload", ts)
             win.setProperty("Widgets.Reload", ts)
             win.setProperty("TMDbHelper.Widgets.Reload", ts)
         except Exception:
@@ -156,8 +167,11 @@ def abort_resolved_play_silently(poster="", background="", clearlogo=""):
         pass
 
 
-def build_plugin_url(query_params):
-    clean_params = {k: str(v) for k, v in query_params.items() if v is not None and str(v) != ""}
+def build_plugin_url(query_params, bust_widget_cache=False):
+    raw = dict(query_params or {})
+    if bust_widget_cache:
+        raw["w_rev"] = get_widget_revision_token()
+    clean_params = {k: str(v) for k, v in raw.items() if v is not None and str(v) != ""}
     if not clean_params:
         return ADDON_URL
     return f"{ADDON_URL}?{urllib.parse.urlencode(clean_params)}"
@@ -3811,7 +3825,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False)
+            trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=bool(cfg.get("reload_skin_on_watched", False)))
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
