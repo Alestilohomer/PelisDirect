@@ -82,7 +82,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
+def trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -1282,20 +1282,12 @@ def configure_dialog(prompt_if_missing=False):
         nolabel="No (mostrar todos los emitidos)",
     )
 
-    reload_skin_choice = dialog.yesno(
-        "Indicador de visto",
-        "¿Recargar la skin al marcar o quitar visto en Trakt para que salga el icono?",
-        yeslabel="Sí",
-        nolabel="No",
-    )
-
     cfg["manifest_url"] = str(new_pelis_url).strip()
     cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
     cfg["ad_apikey"] = str(new_key).strip()
     cfg["resolve_unrestricted"] = bool(resolve_choice)
     cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
     cfg["filter_empty_episodes"] = bool(filter_eps_choice)
-    cfg["reload_skin_on_watched"] = bool(reload_skin_choice)
 
     if save_config(cfg):
         clear_manifest_cache()
@@ -2443,12 +2435,10 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
                     duration_sec=duration_sec,
                 )
 
-        meta_for_item = dict(meta)
-        meta_for_item["name"] = title
         li = xbmcgui.ListItem(label=title)
         apply_meta_artwork_and_info(
             li,
-            meta_for_item,
+            meta,
             default_mediatype="tvshow" if is_series else "movie",
             clearlogo_url=clearlogo_url,
             is_watched=watched_flag,
@@ -3759,7 +3749,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=bool(cfg.get("reload_skin_on_watched", False)))
+            trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
