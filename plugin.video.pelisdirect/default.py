@@ -1104,4 +1104,2000 @@ def configure_dialog(prompt_if_missing=False):
 
     new_aio_url = dialog.input(
         "URL del manifest.json de AIOMetadata (opcional)",
-        defaultt=cfg["aiometadata_manifest
+        defaultt=cfg["aiometadata_manifest_url"],
+        type=xbmcgui.INPUT_ALPHANUM,
+    )
+    if new_aio_url is False:
+        new_aio_url = cfg["aiometadata_manifest_url"]
+
+    new_key = dialog.input(
+        "API Key de AllDebrid",
+        defaultt=cfg["ad_apikey"],
+        type=xbmcgui.INPUT_ALPHANUM,
+    )
+    if new_key is False:
+        new_key = cfg["ad_apikey"]
+
+    resolve_choice = dialog.yesno(
+        "AllDebrid",
+        "¿Resolver enlaces externos con AllDebrid si no son de PeLiS/Reborn?",
+        yeslabel="Sí",
+        nolabel="No",
+    )
+
+    show_filter_choice = dialog.yesno(
+        "Catálogos y Widgets",
+        "¿Mostrar carpeta de filtro por género dentro de los catálogos?",
+        yeslabel="Sí",
+        nolabel="No (más limpio en widgets)",
+    )
+
+    cfg["manifest_url"] = str(new_pelis_url).strip()
+    cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
+    cfg["aiometadata_manifest_url"] = str(new_aio_url).strip()
+    cfg["ad_apikey"] = str(new_key).strip()
+    cfg["resolve_unrestricted"] = bool(resolve_choice)
+    cfg["show_filter_in_catalogs"] = bool(show_filter_choice)
+
+    if save_config(cfg):
+        clear_manifest_cache()
+        notify(ADDON_NAME, "Configuración guardada en config.json", xbmcgui.NOTIFICATION_INFO)
+        return cfg
+
+    notify(ADDON_NAME, "No se pudo guardar config.json", xbmcgui.NOTIFICATION_ERROR)
+    return None
+
+
+def get_base_addon_url(manifest_url):
+    clean = str(manifest_url or "").strip()
+    if not clean:
+        return ""
+    if clean.endswith("/manifest.json"):
+        return clean[:-len("/manifest.json")]
+    return clean.rstrip("/")
+
+
+def load_cache_store():
+    if os.path.exists(MANIFEST_CACHE_PATH):
+        try:
+            with open(MANIFEST_CACHE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception as exc:
+            log(f"Error leyendo caché de manifests: {exc}", xbmc.LOGWARNING)
+    return {}
+
+
+def save_cache_store(store):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(MANIFEST_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False)
+    except Exception as exc:
+        log(f"Error guardando caché de manifests: {exc}", xbmc.LOGWARNING)
+
+
+def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
+    clean_url = str(manifest_url or "").strip()
+    if not clean_url:
+        return {}, False
+
+    store = load_cache_store()
+    entry = store.get(cache_key) if isinstance(store.get(cache_key), dict) else {}
+
+    if (
+        not force_refresh
+        and entry.get("url") == clean_url
+        and (time.time() - float(entry.get("ts") or 0)) < MANIFEST_CACHE_TTL
+        and isinstance(entry.get("manifest"), dict)
+    ):
+        return entry["manifest"], True
+
+    try:
+        resp = requests.get(clean_url, timeout=TIMEOUT)
+        resp.raise_for_status()
+        manifest_data = resp.json()
+        if isinstance(manifest_data, dict):
+            store[cache_key] = {
+                "url": clean_url,
+                "ts": time.time(),
+                "manifest": manifest_data,
+            }
+            save_cache_store(store)
+            return manifest_data, True
+    except Exception as exc:
+        log(f"Error descargando manifest ({cache_key}) '{clean_url}': {exc}", xbmc.LOGERROR)
+
+    if isinstance(entry.get("manifest"), dict):
+        return entry["manifest"], False
+    return {}, False
+
+
+def get_catalog_definition(manifest, media_type, catalog_id):
+    catalogs = manifest.get("catalogs") if isinstance(manifest.get("catalogs"), list) else []
+    for cat in catalogs:
+        if isinstance(cat, dict) and str(cat.get("id") or "") == catalog_id and str(cat.get("type") or "") == media_type:
+            return cat
+    for cat in catalogs:
+        if isinstance(cat, dict) and str(cat.get("id") or "") == catalog_id:
+            return cat
+    return {}
+
+
+def get_catalog_extra_info(cat_def):
+    extras = cat_def.get("extra") if isinstance(cat_def.get("extra"), list) else []
+    genre_options = []
+    default_genre = ""
+    supports_skip = False
+
+    for ex in extras:
+        if not isinstance(ex, dict):
+            continue
+        name = str(ex.get("name") or "").strip()
+        if name == "skip":
+            supports_skip = True
+        elif name == "genre":
+            opts = ex.get("options") if isinstance(ex.get("options"), list) else []
+            genre_options = [str(o).strip() for o in opts if str(o).strip()]
+            is_req = bool(ex.get("isRequired"))
+            default_val = str(ex.get("default") or "").strip()
+            if default_val:
+                default_genre = default_val
+            elif is_req and genre_options:
+                default_genre = genre_options[0]
+
+    return genre_options, default_genre, supports_skip
+
+
+def build_catalog_url(manifest_url, media_type, catalog_id, extra_args=None):
+    base = get_base_addon_url(manifest_url)
+    enc_type = urllib.parse.quote(str(media_type), safe="")
+    enc_id = urllib.parse.quote(str(catalog_id), safe="")
+
+    parts = []
+    if isinstance(extra_args, dict):
+        for k, v in extra_args.items():
+            if v is not None and str(v) != "":
+                parts.append(f"{urllib.parse.quote(str(k), safe='')}={urllib.parse.quote(str(v), safe='')}")
+
+    if parts:
+        return f"{base}/catalog/{enc_type}/{enc_id}/{'&'.join(parts)}.json"
+    return f"{base}/catalog/{enc_type}/{enc_id}.json"
+
+
+def build_meta_url(manifest_url, media_type, media_id):
+    base = get_base_addon_url(manifest_url)
+    encoded_id = urllib.parse.quote(str(media_id), safe=":")
+    return f"{base}/meta/{urllib.parse.quote(str(media_type), safe='')}/{encoded_id}.json"
+
+
+def build_stream_url(manifest_url, media_type, media_id):
+    base = get_base_addon_url(manifest_url)
+    encoded_id = urllib.parse.quote(str(media_id), safe=":")
+    return f"{base}/stream/{urllib.parse.quote(str(media_type), safe='')}/{encoded_id}.json"
+
+
+def type_badge(media_type):
+    t = str(media_type or "").lower()
+    if t in ("series", "tv", "anime.series"):
+        return "Series"
+    if t in ("anime", "anime.movie"):
+        return "Anime"
+    return "Películas"
+
+
+def format_aio_catalog_label(cat):
+    cat_type = str(cat.get("type") or "movie").strip()
+    raw_name = str(cat.get("name") or cat.get("id") or "").strip()
+    badge = type_badge(cat_type)
+    if badge.lower() in raw_name.lower() or "película" in raw_name.lower() or "serie" in raw_name.lower():
+        return raw_name
+    return f"{raw_name} ({badge})"
+
+
+def format_reborn_catalog_label(cat):
+    cat_type = str(cat.get("type") or "movie").strip()
+    raw_name = str(cat.get("name") or cat.get("id") or "").strip()
+    badge = type_badge(cat_type)
+    return f"Reborn · {raw_name} ({badge})"
+
+
+def classify_aio_group(cat):
+    cid = str(cat.get("id") or "").lower()
+    ctype = str(cat.get("type") or "").lower()
+    if cid.startswith("mal.") or "anime" in ctype:
+        return "anime"
+    if ".streaming." in cid or "movistar" in cid or "sky_showtime" in cid:
+        return "platforms"
+    if cid.startswith(("tmdb.trending", "tmdb.top", "trakt.")):
+        return "trending"
+    if ".genres." in cid:
+        return "genres"
+    if ".theme." in cid:
+        return "themes"
+    if ".studios." in cid:
+        return "studios"
+    if ".decades." in cid:
+        return "decades"
+    if ".world." in cid:
+        return "world"
+    return "other"
+
+
+AIO_GROUPS = [
+    ("trending", "Tendencias, Top y Recomendaciones"),
+    ("platforms", "Plataformas de Streaming"),
+    ("anime", "Anime (MyAnimeList)"),
+    ("genres", "Por Género"),
+    ("themes", "Por Temática"),
+    ("studios", "Por Estudio"),
+    ("decades", "Por Década"),
+    ("world", "Por País / Región"),
+    ("other", "Otros Catálogos"),
+]
+
+
+def extract_duration_seconds(meta_obj):
+    if not isinstance(meta_obj, dict):
+        return 0
+    for key in ("runtime", "duration"):
+        raw = meta_obj.get(key)
+        if raw in (None, ""):
+            continue
+        if isinstance(raw, (int, float)):
+            val = int(raw)
+            if val > 0:
+                return val * 60 if val < 600 else val
+        s = str(raw).strip()
+        m_sec = re.search(r"\b(\d+)\s*s(?:eg)?\b", s, re.IGNORECASE)
+        if m_sec and "min" not in s.lower():
+            return int(m_sec.group(1))
+        m_min = re.search(r"\b(\d+)\b", s)
+        if m_min:
+            mins = int(m_min.group(1))
+            if mins > 0:
+                return mins * 60
+    return 0
+
+
+def apply_meta_artwork_and_info(
+    list_item,
+    meta_obj,
+    default_mediatype="movie",
+    clearlogo_url="",
+    is_watched=False,
+    resume_info=None,
+    override_duration_sec=0,
+):
+    if not isinstance(meta_obj, dict):
+        return
+
+    title = str(meta_obj.get("name") or meta_obj.get("title") or "").strip()
+    plot = str(meta_obj.get("description") or meta_obj.get("overview") or "").strip()
+    release_info = str(meta_obj.get("releaseInfo") or meta_obj.get("year") or "").strip()
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", release_info)
+    year_val = int(year_match.group(1)) if year_match else 0
+
+    rating_raw = meta_obj.get("imdbRating") or meta_obj.get("rating")
+    rating_val = 0.0
+    try:
+        if rating_raw not in (None, ""):
+            rating_val = float(str(rating_raw).replace(",", "."))
+    except Exception:
+        rating_val = 0.0
+
+    genres = meta_obj.get("genres") if isinstance(meta_obj.get("genres"), list) else []
+    clean_genres = [str(g).strip() for g in genres if str(g).strip()]
+    duration_sec = int(override_duration_sec or 0) or extract_duration_seconds(meta_obj)
+
+    info_tag = list_item.getVideoInfoTag()
+    if title:
+        info_tag.setTitle(title)
+    if plot:
+        info_tag.setPlot(plot)
+    if year_val > 0:
+        info_tag.setYear(year_val)
+    if rating_val > 0.0:
+        info_tag.setRating(rating_val)
+    if clean_genres:
+        info_tag.setGenres(clean_genres)
+    if duration_sec > 0:
+        info_tag.setDuration(duration_sec)
+    if is_watched:
+        info_tag.setPlaycount(1)
+    elif isinstance(resume_info, dict) and float(resume_info.get("progress") or 0.0) > 0.0:
+        pct = float(resume_info["progress"])
+        tot_sec = float(duration_sec or resume_info.get("total_sec") or 5400.0)
+        res_sec = (pct / 100.0) * tot_sec if tot_sec > 0 else float(resume_info.get("resume_sec") or 0.0)
+        try:
+            info_tag.setResumePoint(res_sec, tot_sec)
+        except Exception:
+            pass
+        try:
+            info_tag.setProgressPercentage(pct)
+        except Exception:
+            pass
+        try:
+            list_item.setProperties({
+                "ResumeTime": str(int(round(res_sec))),
+                "TotalTime": str(int(round(tot_sec))),
+                "PercentPlayed": str(int(round(pct))),
+                "IsResumable": "true",
+            })
+        except Exception:
+            pass
+    info_tag.setMediaType(default_mediatype)
+
+    tmdb_id = extract_tmdb_id(meta_obj)
+    imdb_id = extract_imdb_id(meta_obj)
+    uids = {}
+    if tmdb_id:
+        uids["tmdb"] = tmdb_id
+    if imdb_id:
+        uids["imdb"] = imdb_id
+    if uids:
+        info_tag.setUniqueIDs(uids, "tmdb" if tmdb_id else "imdb")
+
+    poster = str(meta_obj.get("poster") or "").strip()
+    background = str(meta_obj.get("background") or meta_obj.get("fanart") or "").strip()
+    thumbnail = str(meta_obj.get("thumbnail") or poster or background).strip()
+    resolved_logo = str(clearlogo_url or meta_obj.get("logo") or meta_obj.get("clearlogo") or "").strip()
+
+    art = build_art_dict(
+        poster=poster,
+        background=background,
+        clearlogo=resolved_logo,
+        thumb=thumbnail,
+    )
+    if art:
+        list_item.setArt(art)
+
+
+def add_trakt_context_menu(list_item, media_id="", media_type="movie", title="", season="", episode=""):
+    common = {
+        "media_id": media_id,
+        "media_type": media_type,
+        "title": title,
+        "season": str(season or ""),
+        "episode": str(episode or ""),
+    }
+    url_watched = build_plugin_url({"action": "trakt_set_watched", **common, "watched": "1"})
+    url_unwatched = build_plugin_url({"action": "trakt_set_watched", **common, "watched": "0"})
+    list_item.addContextMenuItems([
+        ("Marcar como visto en Trakt", f"RunPlugin({url_watched})"),
+        ("Quitar visto en Trakt", f"RunPlugin({url_unwatched})"),
+    ])
+
+
+def add_catalog_directory_item(cat, source, logo=""):
+    cat_id = str(cat.get("id") or "").strip()
+    cat_type = str(cat.get("type") or "movie").strip()
+    if not cat_id:
+        return
+
+    if source == "aiometadata":
+        label = format_aio_catalog_label(cat)
+    elif source == "reborn":
+        label = format_reborn_catalog_label(cat)
+    else:
+        label = str(cat.get("name") or f"{cat_type} - {cat_id}").strip()
+
+    url = build_plugin_url({
+        "action": "catalog",
+        "source": source,
+        "type": cat_type,
+        "id": cat_id,
+    })
+    li = xbmcgui.ListItem(label=label)
+    if logo:
+        li.setArt({"icon": logo, "thumb": logo, "fanart": logo})
+    xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+
+def list_root_catalogs(cfg, force_refresh=False):
+    if HANDLE < 0 and not force_refresh:
+        return
+
+    sources = [("pelis", "PeLiS", cfg.get("manifest_url") or "")]
+    if cfg.get("reborn_manifest_url"):
+        sources.append(("reborn", "Reborn", cfg.get("reborn_manifest_url") or ""))
+    if cfg.get("aiometadata_manifest_url"):
+        sources.append(("aiometadata", "AIOMetadata", cfg.get("aiometadata_manifest_url") or ""))
+
+    total_sources = len(sources)
+    progress = None
+    if force_refresh:
+        try:
+            progress = xbmcgui.DialogProgress()
+            progress.create(ADDON_NAME, "Actualizando catálogos (0/{0})...".format(total_sources))
+            progress.update(0, "Descargando manifest de PeLiS... (0/{0})".format(total_sources))
+        except Exception:
+            progress = None
+
+    pelis_manifest = {}
+    pelis_ok = False
+    reborn_manifest = {}
+    reborn_ok = False
+    aio_manifest = {}
+    aio_ok = False
+
+    for idx, (s_key, s_label, s_url) in enumerate(sources):
+        if progress is not None:
+            pct = int((idx / max(total_sources, 1)) * 100)
+            progress.update(pct, "Descargando {0}... ({1}/{2})".format(s_label, idx, total_sources))
+        m_data, m_ok = fetch_manifest(s_url, cache_key=s_key, force_refresh=force_refresh)
+        if s_key == "pelis":
+            pelis_manifest, pelis_ok = m_data, m_ok
+        elif s_key == "reborn":
+            reborn_manifest, reborn_ok = m_data, m_ok
+        elif s_key == "aiometadata":
+            aio_manifest, aio_ok = m_data, m_ok
+        if progress is not None:
+            done_count = idx + 1
+            pct_done = int((done_count / max(total_sources, 1)) * 100)
+            progress.update(pct_done, "Completado {0} ({1}/{2})".format(s_label, done_count, total_sources))
+
+    if progress is not None:
+        try:
+            progress.close()
+        except Exception:
+            pass
+
+    pelis_catalogs = pelis_manifest.get("catalogs") if isinstance(pelis_manifest.get("catalogs"), list) else []
+    pelis_logo = str(pelis_manifest.get("logo") or "").strip()
+
+    reborn_catalogs = reborn_manifest.get("catalogs") if isinstance(reborn_manifest.get("catalogs"), list) else []
+    reborn_logo = str(reborn_manifest.get("logo") or pelis_logo).strip()
+
+    aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
+    aio_logo = str(aio_manifest.get("logo") or pelis_logo).strip()
+
+    valid_pelis = [c for c in pelis_catalogs if isinstance(c, dict) and str(c.get("id") or "").strip()]
+    valid_reborn = [
+        c for c in reborn_catalogs
+        if isinstance(c, dict)
+        and str(c.get("id") or "").strip()
+        and str(c.get("id") or "").strip() not in REBORN_SEARCH_IDS
+    ]
+    valid_aio = [
+        c for c in aio_catalogs
+        if isinstance(c, dict)
+        and str(c.get("id") or "").strip()
+        and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
+    ]
+    total_cats = len(valid_pelis) + len(valid_reborn) + len(valid_aio)
+
+    if force_refresh:
+        if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
+            notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en config.json", xbmcgui.NOTIFICATION_WARNING)
+        elif not pelis_ok and not reborn_ok and not aio_ok:
+            notify(ADDON_NAME, "Error descargando catálogos (0 añadidos)", xbmcgui.NOTIFICATION_ERROR)
+        else:
+            notify(
+                ADDON_NAME,
+                "{0} catálogos cargados (PeLiS: {1} · Reborn: {2} · AIO: {3})".format(
+                    total_cats, len(valid_pelis), len(valid_reborn), len(valid_aio)
+                ),
+                xbmcgui.NOTIFICATION_INFO,
+            )
+
+    if HANDLE < 0:
+        if force_refresh:
+            trigger_kodi_widgets_refresh()
+        return
+
+    for cat in pelis_catalogs:
+        if isinstance(cat, dict):
+            add_catalog_directory_item(cat, source="pelis", logo=pelis_logo)
+
+    reborn_genre_catalogs = []
+    for cat in reborn_catalogs:
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("id") or "").strip()
+        if not cid or cid in REBORN_SEARCH_IDS:
+            continue
+        if cid in REBORN_ROOT_IDS:
+            add_catalog_directory_item(cat, source="reborn", logo=reborn_logo)
+        else:
+            reborn_genre_catalogs.append(cat)
+
+    if reborn_genre_catalogs:
+        rg_url = build_plugin_url({"action": "reborn_genres"})
+        li_rg = xbmcgui.ListItem(label=f"Reborn · Por Género ({len(reborn_genre_catalogs)})")
+        if reborn_logo:
+            li_rg.setArt({"icon": reborn_logo, "thumb": reborn_logo, "fanart": reborn_logo})
+        xbmcplugin.addDirectoryItem(HANDLE, rg_url, li_rg, isFolder=True)
+
+    aio_home_catalogs = []
+    aio_extra_catalogs = []
+    for cat in aio_catalogs:
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("id") or "").strip()
+        if not cid or cid in INTERNAL_AIO_IDS:
+            continue
+        if bool(cat.get("showInHome")):
+            aio_home_catalogs.append(cat)
+        else:
+            aio_extra_catalogs.append(cat)
+
+    for cat in aio_home_catalogs:
+        add_catalog_directory_item(cat, source="aiometadata", logo=aio_logo)
+
+    if aio_extra_catalogs:
+        more_url = build_plugin_url({"action": "aio_groups"})
+        li_more = xbmcgui.ListItem(label="AIOMetadata · Más catálogos...")
+        if aio_logo:
+            li_more.setArt({"icon": aio_logo, "thumb": aio_logo, "fanart": aio_logo})
+        xbmcplugin.addDirectoryItem(HANDLE, more_url, li_more, isFolder=True)
+
+    trakt_progress_url = build_plugin_url({"action": "trakt_progress"})
+    li_tp = xbmcgui.ListItem(label="Trakt · Series en progreso")
+    if pelis_logo:
+        li_tp.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_progress_url, li_tp, isFolder=True)
+
+    trakt_wl_movies_url = build_plugin_url({"action": "trakt_watchlist", "media_type": "movies"})
+    li_twm = xbmcgui.ListItem(label="Trakt · Watchlist (Películas)")
+    if pelis_logo:
+        li_twm.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_wl_movies_url, li_twm, isFolder=True)
+
+    trakt_wl_shows_url = build_plugin_url({"action": "trakt_watchlist", "media_type": "shows"})
+    li_tws = xbmcgui.ListItem(label="Trakt · Watchlist (Series)")
+    if pelis_logo:
+        li_tws.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_wl_shows_url, li_tws, isFolder=True)
+
+    trakt_lists_url = build_plugin_url({"action": "trakt_lists"})
+    li_tl = xbmcgui.ListItem(label="Trakt · Mis listas")
+    if pelis_logo:
+        li_tl.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_lists_url, li_tl, isFolder=True)
+
+    trakt_auth_url = build_plugin_url({"action": "trakt_auth"})
+    li_ta = xbmcgui.ListItem(label="Vincular / Autorizar cuenta de Trakt")
+    if pelis_logo:
+        li_ta.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_auth_url, li_ta, isFolder=False)
+
+    search_url = build_plugin_url({"action": "search"})
+    li_search = xbmcgui.ListItem(label="Buscar Película o Serie")
+    if aio_logo or reborn_logo or pelis_logo:
+        icon_s = aio_logo or reborn_logo or pelis_logo
+        li_search.setArt({"icon": icon_s, "thumb": icon_s})
+    xbmcplugin.addDirectoryItem(HANDLE, search_url, li_search, isFolder=True)
+
+    refresh_url = build_plugin_url({"action": "root", "refresh": "1"})
+    li_refresh = xbmcgui.ListItem(label="Actualizar catálogos (PeLiS, Reborn y AIOMetadata)")
+    if pelis_logo:
+        li_refresh.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=True)
+
+    cfg_url = build_plugin_url({"action": "configure"})
+    li_cfg = xbmcgui.ListItem(label="Configurar URLs y API Key")
+    if pelis_logo:
+        li_cfg.setArt({"icon": pelis_logo, "thumb": pelis_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, cfg_url, li_cfg, isFolder=False)
+
+    xbmcplugin.setContent(HANDLE, "files")
+    close_handle(succeeded=True, cache_to_disc=not force_refresh)
+
+
+def list_reborn_genres(cfg):
+    if HANDLE < 0:
+        return
+    reborn_manifest, _ = fetch_manifest(cfg.get("reborn_manifest_url"), cache_key="reborn")
+    reborn_catalogs = reborn_manifest.get("catalogs") if isinstance(reborn_manifest.get("catalogs"), list) else []
+    reborn_logo = str(reborn_manifest.get("logo") or "").strip()
+
+    for cat in reborn_catalogs:
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("id") or "").strip()
+        if not cid or cid in REBORN_SEARCH_IDS or cid in REBORN_ROOT_IDS:
+            continue
+        add_catalog_directory_item(cat, source="reborn", logo=reborn_logo)
+
+    xbmcplugin.setContent(HANDLE, "files")
+    close_handle(succeeded=True, cache_to_disc=True)
+
+
+def list_aio_groups(cfg, params):
+    if HANDLE < 0:
+        return
+
+    aio_manifest, _ = fetch_manifest(cfg.get("aiometadata_manifest_url"), cache_key="aiometadata")
+    aio_catalogs = aio_manifest.get("catalogs") if isinstance(aio_manifest.get("catalogs"), list) else []
+    aio_logo = str(aio_manifest.get("logo") or "").strip()
+
+    extra_catalogs = [
+        c for c in aio_catalogs
+        if isinstance(c, dict)
+        and str(c.get("id") or "").strip()
+        and str(c.get("id") or "").strip() not in INTERNAL_AIO_IDS
+        and not bool(c.get("showInHome"))
+    ]
+
+    selected_group = str(params.get("group") or "").strip()
+    if not selected_group:
+        grouped = {}
+        for cat in extra_catalogs:
+            g_key = classify_aio_group(cat)
+            grouped.setdefault(g_key, []).append(cat)
+
+        for g_key, g_title in AIO_GROUPS:
+            items = grouped.get(g_key) or []
+            if not items:
+                continue
+            url = build_plugin_url({"action": "aio_groups", "group": g_key})
+            li = xbmcgui.ListItem(label=f"{g_title} ({len(items)})")
+            if aio_logo:
+                li.setArt({"icon": aio_logo, "thumb": aio_logo, "fanart": aio_logo})
+            xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+        xbmcplugin.setContent(HANDLE, "files")
+        close_handle(succeeded=True, cache_to_disc=True)
+        return
+
+    for cat in extra_catalogs:
+        if classify_aio_group(cat) == selected_group:
+            add_catalog_directory_item(cat, source="aiometadata", logo=aio_logo)
+
+    xbmcplugin.setContent(HANDLE, "files")
+    close_handle(succeeded=True, cache_to_disc=True)
+
+
+def extract_best_trakt_id(ids_obj):
+    if not isinstance(ids_obj, dict):
+        return ""
+    imdb_id = str(ids_obj.get("imdb") or "").strip()
+    if imdb_id.startswith("tt"):
+        return imdb_id
+    tmdb_id = ids_obj.get("tmdb")
+    if tmdb_id not in (None, ""):
+        clean_t = re.sub(r"\D", "", str(tmdb_id))
+        if clean_t:
+            return f"tmdb:{clean_t}"
+    return ""
+
+
+def fetch_tmdb_summary(tmdb_id, is_series=False):
+    clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
+    if not clean_id:
+        return {}
+    ep_type = "tv" if is_series else "movie"
+    try:
+        resp = requests.get(
+            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
+            timeout=6,
+        )
+        if resp.ok:
+            d = resp.json()
+            p_path = d.get("poster_path") or ""
+            b_path = d.get("backdrop_path") or ""
+            yr = str(d.get("release_date") or d.get("first_air_date") or "")[:4]
+            rt = d.get("runtime")
+            if is_series and not rt:
+                ep_rt = d.get("episode_run_time")
+                if isinstance(ep_rt, list) and ep_rt:
+                    rt = ep_rt[0]
+            return {
+                "poster": f"https://image.tmdb.org/t/p/w500{p_path}" if p_path else "",
+                "background": f"https://image.tmdb.org/t/p/w1280{b_path}" if b_path else "",
+                "description": d.get("overview") or "",
+                "year": yr,
+                "runtime": str(rt or ""),
+                "rating": str(d.get("vote_average") or ""),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def list_trakt_progress(cfg):
+    if HANDLE < 0:
+        return
+    data = trakt_request("GET", "/sync/watched/shows", cfg, params={"extended": "noseasons"}, auth_required=True)
+    if not isinstance(data, list):
+        close_handle(succeeded=False)
+        return
+
+    metas = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        show = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+        ids = show.get("ids") if isinstance(show.get("ids"), dict) else {}
+        sid = extract_best_trakt_id(ids)
+        if not sid:
+            continue
+        title = str(show.get("title") or "Serie").strip()
+        year = str(show.get("year") or "").strip()
+        tmdb_num = ids.get("tmdb")
+        tmdb_info = fetch_tmdb_summary(tmdb_num, is_series=True) if tmdb_num else {}
+        metas.append({
+            "id": sid,
+            "type": "series",
+            "name": title,
+            "tmdb_id": str(tmdb_num or ""),
+            "imdb_id": str(ids.get("imdb") or ""),
+            "poster": tmdb_info.get("poster") or "",
+            "background": tmdb_info.get("background") or "",
+            "description": tmdb_info.get("description") or "",
+            "releaseInfo": year or tmdb_info.get("year") or "",
+            "runtime": tmdb_info.get("runtime") or "",
+            "imdbRating": tmdb_info.get("rating") or "",
+        })
+
+    render_metas_directory(cfg, metas, default_type="series", source="pelis")
+    xbmcplugin.setContent(HANDLE, "tvshows")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def list_trakt_watchlist(cfg, params):
+    if HANDLE < 0:
+        return
+    mtype = str(params.get("media_type") or "movies").strip().lower()
+    if mtype not in ("movies", "shows"):
+        mtype = "movies"
+    is_series = mtype == "shows"
+
+    data = trakt_request("GET", f"/sync/watchlist/{mtype}", cfg, auth_required=True)
+    if not isinstance(data, list):
+        close_handle(succeeded=False)
+        return
+
+    metas = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        obj = entry.get("show" if is_series else "movie")
+        if not isinstance(obj, dict):
+            continue
+        ids = obj.get("ids") if isinstance(obj.get("ids"), dict) else {}
+        mid = extract_best_trakt_id(ids)
+        if not mid:
+            continue
+        title = str(obj.get("title") or "Sin título").strip()
+        year = str(obj.get("year") or "").strip()
+        tmdb_num = ids.get("tmdb")
+        tmdb_info = fetch_tmdb_summary(tmdb_num, is_series=is_series) if tmdb_num else {}
+        metas.append({
+            "id": mid,
+            "type": "series" if is_series else "movie",
+            "name": title,
+            "tmdb_id": str(tmdb_num or ""),
+            "imdb_id": str(ids.get("imdb") or ""),
+            "poster": tmdb_info.get("poster") or "",
+            "background": tmdb_info.get("background") or "",
+            "description": tmdb_info.get("description") or "",
+            "releaseInfo": year or tmdb_info.get("year") or "",
+            "runtime": tmdb_info.get("runtime") or "",
+            "imdbRating": tmdb_info.get("rating") or "",
+        })
+
+    render_metas_directory(cfg, metas, default_type="series" if is_series else "movie", source="pelis")
+    xbmcplugin.setContent(HANDLE, "tvshows" if is_series else "movies")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def list_trakt_user_lists(cfg, params):
+    if HANDLE < 0:
+        return
+
+    user_slug = str(params.get("user_slug") or "").strip()
+    list_slug = str(params.get("list_slug") or "").strip()
+
+    if not user_slug or not list_slug:
+        lists_data = trakt_request("GET", "/users/me/lists", cfg, auth_required=True)
+        if not isinstance(lists_data, list):
+            close_handle(succeeded=False)
+            return
+
+        for lst in lists_data:
+            if not isinstance(lst, dict):
+                continue
+            l_name = str(lst.get("name") or "Lista").strip()
+            l_ids = lst.get("ids") if isinstance(lst.get("ids"), dict) else {}
+            l_slug = str(l_ids.get("slug") or "").strip()
+            usr = lst.get("user") if isinstance(lst.get("user"), dict) else {}
+            u_ids = usr.get("ids") if isinstance(usr.get("ids"), dict) else {}
+            u_slug = str(u_ids.get("slug") or usr.get("username") or "me").strip()
+            if not l_slug:
+                continue
+            url = build_plugin_url({
+                "action": "trakt_lists",
+                "user_slug": u_slug,
+                "list_slug": l_slug,
+            })
+            li = xbmcgui.ListItem(label=l_name)
+            xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+        xbmcplugin.setContent(HANDLE, "files")
+        close_handle(succeeded=True, cache_to_disc=False)
+        return
+
+    items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=True)
+    if not isinstance(items_data, list):
+        close_handle(succeeded=False)
+        return
+
+    metas = []
+    for entry in items_data:
+        if not isinstance(entry, dict):
+            continue
+        itype = str(entry.get("type") or "movie").strip().lower()
+        is_series = itype in ("show", "series", "tv")
+        obj = entry.get("show" if is_series else "movie")
+        if not isinstance(obj, dict):
+            continue
+        ids = obj.get("ids") if isinstance(obj.get("ids"), dict) else {}
+        mid = extract_best_trakt_id(ids)
+        if not mid:
+            continue
+        title = str(obj.get("title") or "Sin título").strip()
+        year = str(obj.get("year") or "").strip()
+        tmdb_num = ids.get("tmdb")
+        tmdb_info = fetch_tmdb_summary(tmdb_num, is_series=is_series) if tmdb_num else {}
+        metas.append({
+            "id": mid,
+            "type": "series" if is_series else "movie",
+            "name": title,
+            "tmdb_id": str(tmdb_num or ""),
+            "imdb_id": str(ids.get("imdb") or ""),
+            "poster": tmdb_info.get("poster") or "",
+            "background": tmdb_info.get("background") or "",
+            "description": tmdb_info.get("description") or "",
+            "releaseInfo": year or tmdb_info.get("year") or "",
+            "runtime": tmdb_info.get("runtime") or "",
+            "imdbRating": tmdb_info.get("rating") or "",
+        })
+
+    render_metas_directory(cfg, metas, default_type="movie", source="pelis")
+    xbmcplugin.setContent(HANDLE, "movies")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def get_source_manifest_url(cfg, source):
+    if source == "reborn" and cfg.get("reborn_manifest_url"):
+        return cfg["reborn_manifest_url"]
+    if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
+        return cfg["aiometadata_manifest_url"]
+    return cfg["manifest_url"]
+
+
+def get_source_manifest(cfg, source):
+    if source == "reborn" and cfg.get("reborn_manifest_url"):
+        data, _ = fetch_manifest(cfg["reborn_manifest_url"], cache_key="reborn")
+        return data
+    if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
+        data, _ = fetch_manifest(cfg["aiometadata_manifest_url"], cache_key="aiometadata")
+        return data
+    data, _ = fetch_manifest(cfg["manifest_url"], cache_key="pelis")
+    return data
+
+
+def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
+    logos_by_idx, runtimes_by_idx = enrich_metas_with_artwork_and_runtime(metas, default_type=default_type)
+    count = 0
+
+    for idx, meta in enumerate(metas):
+        if not isinstance(meta, dict):
+            continue
+        item_id = str(meta.get("id") or "").strip()
+        item_type = str(meta.get("type") or default_type).strip().lower()
+        title = str(meta.get("name") or meta.get("title") or "Sin título").strip()
+        if not item_id:
+            continue
+
+        clearlogo_url = logos_by_idx.get(idx, "")
+        poster_url = str(meta.get("poster") or "").strip()
+        bg_url = str(meta.get("background") or meta.get("fanart") or "").strip()
+        is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
+        tmdb_id = extract_tmdb_id(meta)
+        imdb_id = extract_imdb_id(meta)
+        duration_sec = runtimes_by_idx.get(idx, 0) or extract_duration_seconds(meta)
+
+        watched_flag = False
+        resume_info = None
+        if not is_series:
+            watched_flag = is_item_watched_in_trakt(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, is_series=False)
+            if not watched_flag:
+                resume_info = get_trakt_resume_info(
+                    cfg,
+                    media_id=item_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    is_series=False,
+                    duration_sec=duration_sec,
+                )
+
+        li = xbmcgui.ListItem(label=title)
+        apply_meta_artwork_and_info(
+            li,
+            meta,
+            default_mediatype="tvshow" if is_series else "movie",
+            clearlogo_url=clearlogo_url,
+            is_watched=watched_flag,
+            resume_info=resume_info,
+            override_duration_sec=duration_sec,
+        )
+
+        if is_series:
+            add_trakt_context_menu(li, media_id=item_id, media_type="series", title=title)
+            target_url = build_plugin_url({
+                "action": "seasons",
+                "source": source,
+                "meta_type": item_type,
+                "series_id": item_id,
+                "title": title,
+                "poster": poster_url,
+                "background": bg_url,
+                "clearlogo": clearlogo_url,
+            })
+            xbmcplugin.addDirectoryItem(HANDLE, target_url, li, isFolder=True)
+        else:
+            add_trakt_context_menu(li, media_id=item_id, media_type="movie", title=title)
+            li.setProperty("IsPlayable", "true")
+            target_url = build_plugin_url({
+                "action": "play",
+                "source": source,
+                "meta_type": item_type,
+                "media_type": "movie",
+                "media_id": item_id,
+                "title": title,
+                "duration_sec": str(duration_sec) if duration_sec > 0 else "",
+                "poster": poster_url,
+                "background": bg_url,
+                "clearlogo": clearlogo_url,
+            })
+            xbmcplugin.addDirectoryItem(HANDLE, target_url, li, isFolder=False)
+        count += 1
+    return count
+
+
+def list_catalog_items(cfg, params):
+    if HANDLE < 0:
+        return
+
+    source = str(params.get("source") or "pelis").strip().lower()
+    media_type = str(params.get("type") or "movie").strip()
+    catalog_id = str(params.get("id") or "").strip()
+    genre_val = str(params.get("genre") or "").strip()
+    skip_str = str(params.get("skip") or "").strip()
+
+    if not catalog_id:
+        close_handle(succeeded=False)
+        return
+
+    source_manifest = get_source_manifest(cfg, source)
+    cat_def = get_catalog_definition(source_manifest, media_type, catalog_id)
+    genre_options, default_genre, supports_skip = get_catalog_extra_info(cat_def)
+
+    if str(params.get("pick_genre") or "") == "1" and genre_options:
+        idx = xbmcgui.Dialog().select("Filtrar por género / categoría", genre_options)
+        if idx >= 0:
+            genre_val = genre_options[idx]
+            skip_str = ""
+
+    active_genre = genre_val or default_genre
+    extra_args = {}
+    if active_genre:
+        extra_args["genre"] = active_genre
+    if skip_str.isdigit() and int(skip_str) > 0:
+        extra_args["skip"] = int(skip_str)
+
+    source_manifest_url = get_source_manifest_url(cfg, source)
+    cat_url = build_catalog_url(source_manifest_url, media_type, catalog_id, extra_args=extra_args)
+    log(f"Consultando catálogo ({source}): {cat_url}")
+
+    try:
+        resp = requests.get(cat_url, timeout=TIMEOUT)
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        log(f"Error consultando catálogo '{cat_url}': {exc}", xbmc.LOGERROR)
+        notify(ADDON_NAME, "Error al cargar el catálogo", xbmcgui.NOTIFICATION_ERROR)
+        close_handle(succeeded=False)
+        return
+
+    if cfg.get("show_filter_in_catalogs") and len(genre_options) > 1:
+        filter_label = f"Filtrar por género / categoría ({active_genre or 'Todos'})..."
+        filter_url = build_plugin_url({
+            "action": "catalog",
+            "source": source,
+            "type": media_type,
+            "id": catalog_id,
+            "pick_genre": "1",
+        })
+        li_filter = xbmcgui.ListItem(label=filter_label)
+        xbmcplugin.addDirectoryItem(HANDLE, filter_url, li_filter, isFolder=True)
+
+    metas = payload.get("metas") if isinstance(payload.get("metas"), list) else []
+    rendered_count = render_metas_directory(cfg, metas, default_type=media_type, source=source)
+
+    page_size = int(cat_def.get("pageSize") or 50)
+    current_skip = int(skip_str) if skip_str.isdigit() else 0
+    if supports_skip and rendered_count >= min(page_size, 20):
+        next_skip = current_skip + rendered_count
+        next_url = build_plugin_url({
+            "action": "catalog",
+            "source": source,
+            "type": media_type,
+            "id": catalog_id,
+            "genre": active_genre,
+            "skip": str(next_skip),
+        })
+        li_next = xbmcgui.ListItem(label=f"Página siguiente » ({next_skip + 1}+)")
+        xbmcplugin.addDirectoryItem(HANDLE, next_url, li_next, isFolder=True)
+
+    xbmcplugin.setContent(HANDLE, "tvshows" if media_type in ("series", "tv", "anime") else "movies")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def search_catalogs(cfg, params):
+    if HANDLE < 0:
+        return
+
+    query = clean_val(params.get("q"))
+    if not query:
+        entered = xbmcgui.Dialog().input("Buscar película o serie", type=xbmcgui.INPUT_ALPHANUM)
+        if not entered:
+            close_handle(succeeded=False)
+            return
+        query = entered.strip()
+
+    reborn_url = cfg.get("reborn_manifest_url")
+    aio_url = cfg.get("aiometadata_manifest_url")
+    combined_metas = []
+
+    if reborn_url:
+        for m_type, s_id in (("movie", "reborn-movies"), ("series", "reborn-series")):
+            search_endpoint = build_catalog_url(reborn_url, m_type, s_id, extra_args={"search": query})
+            log(f"Buscando en Reborn ({m_type}): {search_endpoint}")
+            try:
+                resp = requests.get(search_endpoint, timeout=TIMEOUT)
+                if resp.ok:
+                    data = resp.json()
+                    metas = data.get("metas") if isinstance(data.get("metas"), list) else []
+                    combined_metas.extend(metas)
+            except Exception as exc:
+                log(f"Error buscando en Reborn ({m_type}): {exc}", xbmc.LOGWARNING)
+
+    if aio_url:
+        for m_type, s_id in (("movie", "search.movie"), ("series", "search.series")):
+            search_endpoint = build_catalog_url(aio_url, m_type, s_id, extra_args={"search": query})
+            log(f"Buscando en AIOMetadata ({m_type}): {search_endpoint}")
+            try:
+                resp = requests.get(search_endpoint, timeout=TIMEOUT)
+                if resp.ok:
+                    data = resp.json()
+                    metas = data.get("metas") if isinstance(data.get("metas"), list) else []
+                    combined_metas.extend(metas)
+            except Exception as exc:
+                log(f"Error buscando en AIOMetadata ({m_type}): {exc}", xbmc.LOGWARNING)
+
+    if combined_metas:
+        default_src = "reborn" if reborn_url and not aio_url else ("aiometadata" if aio_url else "pelis")
+        render_metas_directory(cfg, combined_metas, default_type="movie", source=default_src)
+        xbmcplugin.setContent(HANDLE, "movies")
+        close_handle(succeeded=True, cache_to_disc=False)
+        return
+
+    try:
+        resp = requests.get(
+            "https://api.themoviedb.org/3/search/multi",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "query": query, "language": "es-ES"},
+            timeout=10,
+        )
+        if resp.ok:
+            for item in resp.json().get("results") or []:
+                mtype = item.get("media_type")
+                if mtype not in ("movie", "tv"):
+                    continue
+                tid = item.get("id")
+                title = item.get("title") or item.get("name") or ""
+                poster_path = item.get("poster_path") or ""
+                bg_path = item.get("backdrop_path") or ""
+                date_str = item.get("release_date") or item.get("first_air_date") or ""
+                combined_metas.append({
+                    "id": f"tmdb:{tid}",
+                    "type": "series" if mtype == "tv" else "movie",
+                    "name": title,
+                    "poster": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "",
+                    "background": f"https://image.tmdb.org/t/p/w1280{bg_path}" if bg_path else "",
+                    "description": item.get("overview") or "",
+                    "releaseInfo": date_str[:4],
+                    "imdbRating": str(item.get("vote_average") or ""),
+                })
+    except Exception as exc:
+        log(f"Error en búsqueda TMDb '{query}': {exc}", xbmc.LOGWARNING)
+
+    if not combined_metas:
+        notify(ADDON_NAME, f"Sin resultados para '{query}'", xbmcgui.NOTIFICATION_INFO)
+        close_handle(succeeded=False)
+        return
+
+    render_metas_directory(cfg, combined_metas, default_type="movie", source="pelis")
+    xbmcplugin.setContent(HANDLE, "movies")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def extract_pelis_compatible_id(meta_obj, fallback_id=""):
+    if isinstance(meta_obj, dict):
+        imdb_id = clean_val(meta_obj.get("imdb_id"))
+        if imdb_id.startswith("tt"):
+            return imdb_id
+
+        moviedb_id = clean_val(meta_obj.get("moviedb_id") or meta_obj.get("tmdb_id"))
+        if moviedb_id:
+            clean_num = re.sub(r"\D", "", moviedb_id)
+            if clean_num:
+                return f"tmdb:{clean_num}"
+
+        raw_id = clean_val(meta_obj.get("id"))
+        if raw_id.startswith(("tt", "tmdb:")):
+            return raw_id
+
+    return clean_val(fallback_id)
+
+
+def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series"):
+    urls_to_try = []
+    types_to_try = [meta_type] if meta_type and meta_type != "series" else []
+    types_to_try.append("series")
+
+    if source == "reborn" and cfg.get("reborn_manifest_url"):
+        for t in types_to_try:
+            u = build_meta_url(cfg["reborn_manifest_url"], t, series_id)
+            if u not in urls_to_try:
+                urls_to_try.append(u)
+
+    if source == "aiometadata" and cfg.get("aiometadata_manifest_url"):
+        for t in types_to_try:
+            u = build_meta_url(cfg["aiometadata_manifest_url"], t, series_id)
+            if u not in urls_to_try:
+                urls_to_try.append(u)
+
+    if cfg.get("manifest_url") and series_id.startswith(("tt", "tmdb:")):
+        pelis_meta_url = build_meta_url(cfg["manifest_url"], "series", series_id)
+        if pelis_meta_url not in urls_to_try:
+            urls_to_try.append(pelis_meta_url)
+
+    for meta_url in urls_to_try:
+        log(f"Consultando meta de serie: {meta_url}")
+        try:
+            resp = requests.get(meta_url, timeout=TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and isinstance(data.get("meta"), dict):
+                meta_obj = data["meta"]
+                if isinstance(meta_obj.get("videos"), list) and meta_obj["videos"]:
+                    return meta_obj
+        except Exception as exc:
+            log(f"Error consultando meta de serie '{meta_url}': {exc}", xbmc.LOGWARNING)
+    return {}
+
+
+def list_series_seasons(cfg, params):
+    if HANDLE < 0:
+        return
+
+    source = str(params.get("source") or "pelis").strip().lower()
+    meta_type = str(params.get("meta_type") or "series").strip().lower()
+    series_id = str(params.get("series_id") or "").strip()
+    series_title = str(params.get("title") or "Serie").strip()
+    poster = str(params.get("poster") or "").strip()
+    background = str(params.get("background") or "").strip()
+    clearlogo = str(params.get("clearlogo") or "").strip()
+
+    if not series_id:
+        close_handle(succeeded=False)
+        return
+
+    meta = fetch_series_meta(cfg, series_id, source=source, meta_type=meta_type)
+    videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
+    poster = poster or str(meta.get("poster") or "").strip()
+    background = background or str(meta.get("background") or "").strip()
+    clearlogo = clearlogo or str(meta.get("logo") or meta.get("clearlogo") or "").strip()
+    if not clearlogo:
+        tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
+        if tmdb_id:
+            logo_url, fetched = fetch_tmdb_clearlogo(tmdb_id, is_series=True)
+            if fetched:
+                save_artwork_cache(load_artwork_cache())
+            if logo_url:
+                clearlogo = logo_url
+
+    pelis_base_id = extract_pelis_compatible_id(meta, fallback_id=series_id)
+
+    seasons_found = sorted({
+        int(v.get("season"))
+        for v in videos
+        if isinstance(v, dict) and str(v.get("season") or "").isdigit() and int(v.get("season")) > 0
+    })
+    if not seasons_found and any(isinstance(v, dict) and str(v.get("season") or "").isdigit() for v in videos):
+        seasons_found = [0]
+
+    for s_num in seasons_found:
+        url = build_plugin_url({
+            "action": "episodes",
+            "source": source,
+            "meta_type": meta_type,
+            "series_id": series_id,
+            "pelis_base_id": pelis_base_id,
+            "season": str(s_num),
+            "title": series_title,
+            "poster": poster,
+            "background": background,
+            "clearlogo": clearlogo,
+        })
+        label = f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0"
+        li = xbmcgui.ListItem(label=label)
+        info_tag = li.getVideoInfoTag()
+        info_tag.setTitle(label)
+        info_tag.setTVShowTitle(series_title)
+        info_tag.setSeason(s_num)
+        info_tag.setMediaType("season")
+        art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+        if art:
+            li.setArt(art)
+        xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+    xbmcplugin.setContent(HANDLE, "seasons")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def list_season_episodes(cfg, params):
+    if HANDLE < 0:
+        return
+
+    source = str(params.get("source") or "pelis").strip().lower()
+    meta_type = str(params.get("meta_type") or "series").strip().lower()
+    series_id = str(params.get("series_id") or "").strip()
+    pelis_base_id = str(params.get("pelis_base_id") or "").strip()
+    season_str = str(params.get("season") or "1").strip()
+    series_title = str(params.get("title") or "Serie").strip()
+    poster = str(params.get("poster") or "").strip()
+    background = str(params.get("background") or "").strip()
+    clearlogo = str(params.get("clearlogo") or "").strip()
+
+    if not series_id:
+        close_handle(succeeded=False)
+        return
+
+    try:
+        target_season = int(season_str)
+    except Exception:
+        target_season = 1
+
+    meta = fetch_series_meta(cfg, series_id, source=source, meta_type=meta_type)
+    videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
+    poster = poster or str(meta.get("poster") or "").strip()
+    background = background or str(meta.get("background") or "").strip()
+    clearlogo = clearlogo or str(meta.get("logo") or meta.get("clearlogo") or "").strip()
+    resolved_base_id = pelis_base_id or extract_pelis_compatible_id(meta, fallback_id=series_id)
+    tmdb_id = extract_tmdb_id(meta)
+    imdb_id = extract_imdb_id(meta)
+
+    default_ep_duration = extract_duration_seconds(meta)
+    if default_ep_duration <= 0 and (tmdb_id or imdb_id):
+        _, rt_sec, dirty = fetch_tmdb_artwork_and_runtime(
+            tmdb_id,
+            is_series=True,
+            need_logo=False,
+            need_runtime=True,
+            imdb_id=imdb_id,
+        )
+        if dirty:
+            save_artwork_cache(load_artwork_cache())
+        if rt_sec > 0:
+            default_ep_duration = rt_sec
+
+    episodes = [
+        v for v in videos
+        if isinstance(v, dict) and str(v.get("season") or "").isdigit() and int(v.get("season")) == target_season
+    ]
+    episodes.sort(key=lambda v: int(v.get("episode") or 0) if str(v.get("episode") or "").isdigit() else 0)
+
+    for ep in episodes:
+        ep_num = int(ep.get("episode") or 0) if str(ep.get("episode") or "").isdigit() else 0
+        raw_title = str(ep.get("title") or ep.get("name") or f"Episodio {ep_num}").strip()
+        raw_ep_id = str(ep.get("id") or "").strip()
+        if resolved_base_id.startswith(("tt", "tmdb:")) and ep_num > 0:
+            ep_id = f"{resolved_base_id}:{target_season}:{ep_num}"
+        else:
+            ep_id = raw_ep_id or f"{series_id}:{target_season}:{ep_num}"
+
+        overview = str(ep.get("overview") or "").strip()
+        thumb = str(ep.get("thumbnail") or poster or background).strip()
+        duration_sec = extract_duration_seconds(ep) or default_ep_duration
+        ep_watched = is_item_watched_in_trakt(
+            cfg,
+            media_id=resolved_base_id or series_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            is_series=True,
+            season=target_season,
+            episode=ep_num,
+        )
+        ep_resume = None
+        if not ep_watched:
+            ep_resume = get_trakt_resume_info(
+                cfg,
+                media_id=resolved_base_id or series_id,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
+                is_series=True,
+                season=target_season,
+                episode=ep_num,
+                duration_sec=duration_sec,
+            )
+
+        display_label = f"{target_season}x{ep_num:02d} - {raw_title}" if ep_num > 0 else raw_title
+        full_title = f"{series_title} ({display_label})"
+
+        li = xbmcgui.ListItem(label=display_label)
+        li.setProperty("IsPlayable", "true")
+        info_tag = li.getVideoInfoTag()
+        info_tag.setTitle(display_label)
+        info_tag.setTVShowTitle(series_title)
+        info_tag.setSeason(target_season)
+        if ep_num > 0:
+            info_tag.setEpisode(ep_num)
+        if overview:
+            info_tag.setPlot(overview)
+        if duration_sec > 0:
+            info_tag.setDuration(duration_sec)
+        if ep_watched:
+            info_tag.setPlaycount(1)
+        elif isinstance(ep_resume, dict) and float(ep_resume.get("progress") or 0.0) > 0.0:
+            pct = float(ep_resume["progress"])
+            tot_sec = float(duration_sec or ep_resume.get("total_sec") or 2700.0)
+            res_sec = (pct / 100.0) * tot_sec if tot_sec > 0 else float(ep_resume.get("resume_sec") or 0.0)
+            try:
+                info_tag.setResumePoint(res_sec, tot_sec)
+            except Exception:
+                pass
+            try:
+                info_tag.setProgressPercentage(pct)
+            except Exception:
+                pass
+            try:
+                li.setProperties({
+                    "ResumeTime": str(int(round(res_sec))),
+                    "TotalTime": str(int(round(tot_sec))),
+                    "PercentPlayed": str(int(round(pct))),
+                    "IsResumable": "true",
+                })
+            except Exception:
+                pass
+        info_tag.setMediaType("episode")
+
+        add_trakt_context_menu(
+            li,
+            media_id=ep_id,
+            media_type="series",
+            title=series_title,
+            season=target_season,
+            episode=ep_num,
+        )
+
+        art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=thumb)
+        if art:
+            li.setArt(art)
+
+        play_url = build_plugin_url({
+            "action": "play",
+            "source": source,
+            "meta_type": meta_type,
+            "media_type": "series",
+            "media_id": ep_id,
+            "title": full_title,
+            "series_title": series_title,
+            "season": str(target_season),
+            "episode": str(ep_num),
+            "duration_sec": str(duration_sec) if duration_sec > 0 else "",
+            "poster": poster,
+            "background": background,
+            "clearlogo": clearlogo,
+        })
+        xbmcplugin.addDirectoryItem(HANDLE, play_url, li, isFolder=False)
+
+    xbmcplugin.setContent(HANDLE, "episodes")
+    close_handle(succeeded=True, cache_to_disc=False)
+
+
+def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
+    clean_id = clean_val(media_id)
+    if clean_id.startswith(("tt", "tmdb:")):
+        return clean_id
+
+    parts = clean_id.split(":")
+    base_prefix_id = ":".join(parts[:2]) if len(parts) >= 2 else clean_id
+    suffix = ":" + ":".join(parts[2:]) if len(parts) > 2 else ""
+
+    if clean_id.startswith("reborn:") and cfg.get("reborn_manifest_url"):
+        try:
+            u = build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id)
+            resp = requests.get(u, timeout=10)
+            if resp.ok:
+                meta_obj = resp.json().get("meta") if isinstance(resp.json(), dict) else {}
+                bridged = extract_pelis_compatible_id(meta_obj, fallback_id="")
+                if bridged.startswith(("tt", "tmdb:")):
+                    log(f"Puente Reborn {clean_id} -> {bridged}{suffix}")
+                    return f"{bridged}{suffix}"
+        except Exception as exc:
+            log(f"Error haciendo puente de ID '{clean_id}' en Reborn: {exc}", xbmc.LOGWARNING)
+
+    aio_url = cfg.get("aiometadata_manifest_url")
+    if aio_url:
+        try:
+            u = build_meta_url(aio_url, meta_type or "movie", base_prefix_id)
+            resp = requests.get(u, timeout=10)
+            if resp.ok:
+                meta_obj = resp.json().get("meta") if isinstance(resp.json(), dict) else {}
+                bridged = extract_pelis_compatible_id(meta_obj, fallback_id="")
+                if bridged.startswith(("tt", "tmdb:")):
+                    log(f"Puente AIOMetadata {clean_id} -> {bridged}{suffix}")
+                    return f"{bridged}{suffix}"
+        except Exception as exc:
+            log(f"Error haciendo puente de ID '{clean_id}' en AIOMetadata: {exc}", xbmc.LOGWARNING)
+
+    if title:
+        clean_t = re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip()
+        is_series = bool(suffix) or (meta_type in ("series", "tv", "anime.series"))
+        ep_type = "tv" if is_series else "movie"
+        try:
+            resp = requests.get(
+                f"https://api.themoviedb.org/3/search/{ep_type}",
+                params={"api_key": TMDB_PUBLIC_API_KEY, "query": clean_t, "language": "es-ES"},
+                timeout=10,
+            )
+            if resp.ok:
+                results = resp.json().get("results") or []
+                if results and results[0].get("id"):
+                    tid = str(results[0]["id"]).strip()
+                    log(f"Puente TMDb '{clean_t}' -> tmdb:{tid}{suffix}")
+                    return f"tmdb:{tid}{suffix}"
+        except Exception as exc:
+            log(f"Error haciendo puente TMDb para '{clean_t}': {exc}", xbmc.LOGWARNING)
+
+    return clean_id
+
+
+def read_last_tmdbhelper_play_from_log():
+    if not os.path.exists(KODI_LOG_PATH):
+        return {}
+    try:
+        file_size = os.path.getsize(KODI_LOG_PATH)
+        read_bytes = min(file_size, 65536)
+        with open(KODI_LOG_PATH, "rb") as f:
+            if file_size > read_bytes:
+                f.seek(file_size - read_bytes)
+            chunk = f.read().decode("utf-8", errors="ignore")
+
+        matches = re.findall(r"Attempting to play item\s*(\{[^\r\n]+\})", chunk)
+        if not matches:
+            return {}
+
+        parsed = ast.literal_eval(matches[-1].strip())
+        if not isinstance(parsed, dict):
+            return {}
+
+        tmdb_id = clean_val(parsed.get("tmdb_id") or parsed.get("id"))
+        imdb_id = clean_val(parsed.get("imdb_id") or parsed.get("imdb"))
+        tmdb_type = clean_val(parsed.get("tmdb_type") or parsed.get("type")).lower()
+        season = clean_val(parsed.get("season"))
+        episode = clean_val(parsed.get("episode"))
+        title = clean_val(parsed.get("title") or parsed.get("showname"))
+        year = clean_val(parsed.get("year"))
+
+        is_series = (tmdb_type in ("tv", "episode", "series", "season")) or bool(season and episode)
+        return {
+            "imdb_id": imdb_id,
+            "tmdb_id": tmdb_id,
+            "title": title,
+            "year": year,
+            "season": season,
+            "episode": episode,
+            "is_series": is_series,
+        }
+    except Exception as exc:
+        log(f"Error leyendo contexto desde kodi.log: {exc}", xbmc.LOGWARNING)
+        return {}
+
+
+def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    if not clean_tmdb:
+        return "", "", ""
+    endpoint_type = "tv" if is_series else "movie"
+    imdb_val = ""
+    title_val = ""
+    year_val = ""
+    try:
+        resp = requests.get(
+            f"https://api.themoviedb.org/3/{endpoint_type}/{clean_tmdb}",
+            params={
+                "api_key": TMDB_PUBLIC_API_KEY,
+                "language": "es-ES",
+                "append_to_response": "external_ids",
+            },
+            timeout=10,
+        )
+        if resp.ok:
+            data = resp.json()
+            ext = data.get("external_ids") if isinstance(data.get("external_ids"), dict) else {}
+            imdb_val = str(ext.get("imdb_id") or data.get("imdb_id") or "").strip()
+            title_val = str(data.get("title") or data.get("name") or "").strip()
+            date_str = str(data.get("release_date") or data.get("first_air_date") or "")
+            m = re.search(r"\b(\d{4})\b", date_str)
+            if m:
+                year_val = m.group(1)
+    except Exception as exc:
+        log(f"Error consultando TMDb ID {clean_tmdb}: {exc}", xbmc.LOGWARNING)
+    return imdb_val, title_val, year_val
+
+
+def format_bytes_short(size_bytes):
+    try:
+        val = float(size_bytes)
+    except Exception:
+        return ""
+    if val <= 0:
+        return ""
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if units[idx] in ("GB", "TB"):
+        return f"{val:.1f} {units[idx]}"
+    return f"{int(round(val))} {units[idx]}"
+
+
+def clean_line(text):
+    if not text:
+        return ""
+    s = re.sub(r"[\U00010000-\U0010ffff]", "", str(text))
+    s = "".join(ch for ch in s if ord(ch) < 0x2600 or (0x2600 <= ord(ch) <= 0x27BF and ord(ch) not in (0x26A1,)))
+    s = s.replace("⚡", "").strip()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def extract_stream_size_bytes(stream_obj):
+    if not isinstance(stream_obj, dict):
+        return 0.0
+    hints = stream_obj.get("behaviorHints") if isinstance(stream_obj.get("behaviorHints"), dict) else {}
+    for raw_val in (hints.get("videoSize"), stream_obj.get("size")):
+        try:
+            fval = float(raw_val)
+            if fval > 0:
+                return fval
+        except Exception:
+            pass
+
+    combined_text = f"{stream_obj.get('name') or ''}\n{stream_obj.get('description') or ''}"
+    m = re.search(r"\b(\d+(?:[.,]\d+)?)\s*(TB|GB|MB|KB)\b", combined_text, re.IGNORECASE)
+    if m:
+        num = float(m.group(1).replace(",", "."))
+        unit = m.group(2).upper()
+        mult = {"TB": 1024**4, "GB": 1024**3, "MB": 1024**2, "KB": 1024}
+        return num * mult.get(unit, 1)
+    return 0.0
+
+
+def extract_resolution(combined_text):
+    low = combined_text.lower()
+    if re.search(r"\b(4k|2160p|uhd)\b", low):
+        return "4K"
+    if re.search(r"\b1080p\b", low):
+        return "1080p"
+    if re.search(r"\b720p\b", low):
+        return "720p"
+    m = re.search(r"\b(\d{3,4}p)\b", low)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def extract_hdr_tags(combined_text):
+    tags = []
+    if re.search(r"\b(dolby\s*vision|dv)\b", combined_text, re.IGNORECASE):
+        tags.append("DV")
+    if re.search(r"\bhdr10\+\b", combined_text, re.IGNORECASE):
+        tags.append("HDR10+")
+    elif re.search(r"\bhdr10\b", combined_text, re.IGNORECASE):
+        tags.append("HDR10")
+    elif re.search(r"\bhdr\b", combined_text, re.IGNORECASE):
+        tags.append("HDR")
+    return " ".join(tags)
+
+
+def extract_lang_tags(combined_text):
+    low = combined_text.lower()
+    found = []
+
+    has_cast = "castellano" in low or re.search(r"\b(spa|es-es|cast)\b", low)
+    has_esp = "español" in low and not has_cast
+    has_lat = "latino" in low or re.search(r"\b(lat|es-419)\b", low)
+    has_eng = "inglés" in low or "english" in low or re.search(r"\b(eng|en)\b", low)
+    has_dual = "dual" in low
+    has_vose = "vose" in low or "sub" in low
+
+    if has_cast:
+        found.append("CAST")
+    elif has_esp:
+        found.append("ES")
+    if has_lat:
+        found.append("LAT")
+    if has_eng:
+        found.append("EN")
+    if has_dual and not found:
+        found.append("DUAL")
+    if has_vose and "VOSE" not in found:
+        found.append("VOSE")
+
+    return "/".join(found)
+
+
+def extract_audio_codecs(combined_text):
+    norm = re.sub(r"[._/]", " ", combined_text)
+    codecs = []
+    patterns = [
+        (r"\btrue\s*hd\b|\btruehd\b", "TrueHD"),
+        (r"\batmos\b", "Atmos"),
+        (r"\bdts\s*x\b|\bdts\s*hd\s*ma\b|\bdts\s*hd\b", "DTS-HD"),
+        (r"\bdts\b", "DTS"),
+        (r"\be\s*ac\s*3\b|\bddp\b|\bdd\+", "E-AC3"),
+        (r"\bac\s*3\b|\bdd5\s*1\b|\bdd2\s*0\b|\bdd\b", "AC3"),
+        (r"\baac\b", "AAC"),
+        (r"\bflac\b", "FLAC"),
+        (r"\bopus\b", "OPUS"),
+    ]
+    for pat, label in patterns:
+        if re.search(pat, norm, re.IGNORECASE) and label not in codecs:
+            codecs.append(label)
+
+    ch_match = re.search(r"\b(7\.1|5\.1|2\.0)\b", norm)
+    if ch_match:
+        ch_str = ch_match.group(1)
+        if codecs:
+            codecs[0] = f"{codecs[0]} {ch_str}"
+        else:
+            codecs.append(ch_str)
+
+    return " ".join(codecs)
+
+
+def format_stream_label(stream_obj):
+    if not isinstance(stream_obj, dict):
+        return "Enlace"
+
+    provider_code = str(stream_obj.get("_provider") or "").strip().upper()
+    prefix = f"[{provider_code}] " if provider_code in ("P", "R") else ""
+
+    raw_name = clean_line(stream_obj.get("name") or "")
+    raw_desc = clean_line(stream_obj.get("description") or "")
+    hints = stream_obj.get("behaviorHints") if isinstance(stream_obj.get("behaviorHints"), dict) else {}
+    filename = clean_line(hints.get("filename") or "")
+
+    combined = f"{raw_name} {raw_desc} {filename}"
+
+    size_bytes = extract_stream_size_bytes(stream_obj)
+    if size_bytes > 0:
+        size_str = format_bytes_short(size_bytes)
+    else:
+        m_sz = re.search(r"\b(\d+(?:[.,]\d+)?\s*(?:TB|GB|MB|KB))\b", combined, re.IGNORECASE)
+        size_str = m_sz.group(1).replace(",", ".").upper() if m_sz else "? GB"
+
+    res_str = extract_resolution(combined)
+    hdr_str = extract_hdr_tags(combined)
+    lang_str = extract_lang_tags(combined)
+    audio_str = extract_audio_codecs(combined)
+
+    parts = [size_str]
+    if res_str:
+        parts.append(res_str)
+    if hdr_str:
+        parts.append(hdr_str)
+    if lang_str:
+        parts.append(lang_str)
+    if audio_str:
+        parts.append(audio_str)
+
+    return f"{prefix}{' | '.join(parts)}"
+
+
+def follow_pelis_play_url(play_url):
+    try:
+        resp = requests.get(play_url, allow_redirects=True, stream=True, timeout=TIMEOUT)
+        final_url = resp.url
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        status = resp.status_code
+        log(f"PeLiS /play/ -> status={status} final_url={final_url} content_type={content_type}")
+
+        if "application/json" in content_type or final_url.endswith(".json"):
+            try:
+                data = resp.json()
+                for k in ("url", "link", "stream", "download_url"):
+                    if isinstance(data, dict) and isinstance(data.get(k), str) and data[k].startswith("http"):
+                        resp.close()
+                        return data[k]
+            except Exception:
+                pass
+        resp.close()
+        if status < 400 and final_url:
+            return final_url
+    except Exception as exc:
+        log(f"Error siguiendo URL de PeLiS: {exc}", xbmc.LOGWARNING)
+    return play_url
+
+
+def ad_unrestrict(apikey, link):
+    if not apikey or not link:
+        return link
+    try:
+        resp = requests.get(
+            "https://api.alldebrid.com/v4/link/unlock",
+            params={"agent": "KodiPelisDirect", "apikey": apikey, "link": link},
+            timeout=TIMEOUT,
+        )
+        data = resp.json()
+        if data.get("status") == "success":
+            unlocked = data.get("data", {}).get("link")
+            if unlocked:
+                return unlocked
+    except Exception as exc:
+        log(f"Error unlocking link in AllDebrid: {exc}", xbmc.LOGWARNING)
+    return link
+
+
+def resolve_stream_target(stream_obj, apikey, resolve_enabled):
+    if not isinstance(stream_obj, dict):
+        return None
+    direct_url = str(stream_obj.get("url") or stream_obj.get("stream") or stream_obj.get("link") or "").strip()
+    if not direct_url:
+        return None
+
+    if "pelis-addon.com" in direct_url and "/play/" in direct_url:
+        return follow_pelis_play_url(direct_url)
+
+    if resolve_enabled and apikey and ("alldebrid" not in direct_url.lower()) and ("debrid.it" not in direct_url.lower()):
+        return ad_unrestrict(apikey, direct_url)
+
+    return direct_url
+
+
+def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code=""):
+    log(f"Consultando stream endpoint de {provider_label}: {endpoint_url}")
+    try:
+        resp = requests.get(endpoint_url, timeout=TIMEOUT)
+        resp.raise_for_status()
+        payload = resp.json()
+        streams = payload.get("streams") if isinstance(payload, dict) and isinstance(payload.get("streams"), list) else []
+        tagged = []
+        for s in streams:
+            if isinstance(s, dict):
+                item = dict(s)
+                if provider_code:
+                    item["_provider"] = provider_code
+                tagged.append(item)
+        return tagged
+    except Exception as exc:
+        log(f"Error consultando {provider_label} '{endpoint_url}': {exc}", xbmc.LOGWARNING)
+        return []
+
+
+def play_media(cfg, params):
+    poster = clean_val(params.get("poster"))
+    background = clean_val(params.get("background"))
+    clearlogo = clean_val(params.get("clearlogo"))
+
+    if not cfg["manifest_url"] and not cfg["reborn_manifest_url"]:
+        cfg = configure_dialog(prompt_if_missing=True)
+    if not cfg or (not cfg["manifest_url"] and not cfg["reborn_manifest_url"]):
+        notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en config.json", xbmcgui.NOTIFICATION_ERROR)
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+        return
+
+    manifest_url = cfg["manifest_url"]
+    reborn_url = cfg["reborn_manifest_url"]
+    apikey = cfg["ad_apikey"]
+    resolve_enabled = cfg["resolve_unrestricted"]
+
+    direct_media_id = clean_val(params.get("media_id"))
+    direct_media_type = clean_val(params.get("media_type")).lower()
+    meta_type = clean_val(params.get("meta_type")).lower() or direct_media_type
+    title = clean_val(params.get("title"))
+    series_title = clean_val(params.get("series_title"))
+    season = clean_val(params.get("season"))
+    episode = clean_val(params.get("episode"))
+    dur_param_str = clean_val(params.get("duration_sec"))
+    known_duration_sec = int(dur_param_str) if dur_param_str.isdigit() else 0
+
+    if direct_media_id:
+        media_id = bridge_foreign_id_to_pelis(cfg, direct_media_id, meta_type=meta_type, title=title)
+        media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if media_id.count(":") >= 3 else "movie")
+    else:
+        log_ctx = read_last_tmdbhelper_play_from_log()
+        imdb_id = clean_val(params.get("imdb_id") or params.get("imdb")) or clean_val(log_ctx.get("imdb_id"))
+        tmdb_id = clean_val(params.get("tmdb_id") or params.get("tmdb") or params.get("id")) or clean_val(log_ctx.get("tmdb_id"))
+        title = title or clean_val(params.get("title") or params.get("showname")) or clean_val(log_ctx.get("title"))
+        season = season or clean_val(log_ctx.get("season"))
+        episode = episode or clean_val(log_ctx.get("episode"))
+        is_series = bool(season and episode) or bool(log_ctx.get("is_series"))
+
+        if tmdb_id and (not imdb_id or not title):
+            conv_imdb, conv_title, _ = resolve_metadata_from_tmdb_id(tmdb_id, is_series=is_series)
+            imdb_id = imdb_id or conv_imdb
+            title = title or conv_title
+
+        base_id = imdb_id if imdb_id else (f"tmdb:{tmdb_id}" if tmdb_id else "")
+        if season and episode and base_id:
+            media_type = "series"
+            media_id = f"{base_id}:{int(season)}:{int(episode)}"
+        else:
+            media_type = "movie"
+            media_id = base_id
+
+    if not media_id:
+        notify(ADDON_NAME, "No se pudo obtener ID de contenido", xbmcgui.NOTIFICATION_WARNING)
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+        return
+
+    resume_start_sec = 0.0
+    if get_trakt_access_token(cfg, notify_missing=False):
+        res_info = get_trakt_resume_info(
+            cfg,
+            media_id=media_id,
+            is_series=(media_type == "series"),
+            season=season,
+            episode=episode,
+            duration_sec=known_duration_sec,
+        )
+        if isinstance(res_info, dict) and float(res_info.get("progress") or 0.0) > 0.0:
+            pct_val = float(res_info["progress"])
+            est_total = float(known_duration_sec or (5400 if media_type == "movie" else 2700))
+            mins_est = max(1, int(round(((pct_val / 100.0) * est_total) / 60.0)))
+            choice = xbmcgui.Dialog().select(
+                title or "Reanudar reproducción",
+                [
+                    f"Reanudar desde aprox. min {mins_est} ({pct_val:.0f}% en Trakt)",
+                    "Empezar desde el principio",
+                ],
+            )
+            if choice < 0:
+                abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+                return
+            if choice == 0:
+                resume_start_sec = float(res_info.get("resume_sec") or 0.0)
+
+    endpoints = []
+    if manifest_url:
+        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P"))
+    if reborn_url:
+        reborn_id = direct_media_id if direct_media_id.startswith("reborn:") else media_id
+        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn", "R"))
+
+    raw_streams = []
+    if len(endpoints) == 1:
+        raw_streams = fetch_streams_from_endpoint(endpoints[0][0], endpoints[0][1], provider_code=endpoints[0][2])
+    elif len(endpoints) > 1:
+        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
+            futures = [
+                pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl, ep_code)
+                for ep_url, ep_lbl, ep_code in endpoints
+            ]
+            for fut in as_completed(futures):
+                try:
+                    raw_streams.extend(fut.result() or [])
+                except Exception:
+                    pass
+
+    if not raw_streams:
+        notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+        return
+
+    streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
+    labels = [format_stream_label(s) for s in streams]
+
+    idx = xbmcgui.Dialog().select(f"Selecciona enlace: {title or 'PelisDirect'}", labels)
+    if idx < 0:
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+        return
+
+    chosen = streams[idx]
+    final_url = resolve_stream_target(chosen, apikey, resolve_enabled)
+    if not final_url:
+        notify(ADDON_NAME, "No se pudo resolver el enlace", xbmcgui.NOTIFICATION_ERROR)
+        abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
+        return
+
+    item = xbmcgui.ListItem(label=title or labels[idx], path=final_url)
+    item.setPath(final_url)
+    item.setProperty("IsPlayable", "true")
+    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+    if art:
+        item.setArt(art)
+
+    if get_trakt_access_token(cfg, notify_missing=False):
+        monitor_playback_for_trakt(
+            cfg,
+            media_id=media_id,
+            media_type=media_type,
+            title=series_title or title,
+            season=season,
+            episode=episode,
+            resume_start_sec=resume_start_sec,
+        )
+
+    if HANDLE >= 0:
+        xbmcplugin.setResolvedUrl(HANDLE, True, item)
+    else:
+        log(f"Reproduciendo -> {final_url}")
+        xbmc.Player().play(final_url, item)
+
+
+def main():
+    raw_query = sys.argv[2][1:] if len(sys.argv) > 2 and sys.argv[2].startswith("?") else ""
+    params = dict(urllib.parse.parse_qsl(raw_query))
+    action = str(params.get("action") or "").strip().lower()
+    log(f"Arranque con argv={sys.argv[1:]} action={action} params={params}")
+
+    cfg = load_config()
+    if not cfg["manifest_url"] and not cfg["reborn_manifest_url"] and action not in ("configure", "trakt_auth"):
+        cfg = configure_dialog(prompt_if_missing=True) or cfg
+
+    if action == "configure":
+        configure_dialog(prompt_if_missing=False)
+        close_handle(succeeded=False)
+    elif action == "trakt_auth":
+        authorize_trakt_dialog(cfg)
+        close_handle(succeeded=False)
+    elif action == "trakt_progress":
+        list_trakt_progress(cfg)
+    elif action == "trakt_watchlist":
+        list_trakt_watchlist(cfg, params)
+    elif action == "trakt_lists":
+        list_trakt_user_lists(cfg, params)
+    elif action == "trakt_set_watched":
+        ok = send_trakt_watched_state(
+            cfg,
+            mark_watched=(str(params.get("watched") or "1") == "1"),
+            media_id=clean_val(params.get("media_id")),
+            media_type=clean_val(params.get("media_type")),
+            title=clean_val(params.get("title")),
+            season=clean_val(params.get("season")),
+            episode=clean_val(params.get("episode")),
+            silent=False,
+        )
+        if ok:
+            trigger_kodi_widgets_refresh()
+        close_handle(succeeded=False)
+    elif action == "reborn_genres":
+        list_reborn_genres(cfg)
+    elif action == "aio_groups":
+        list_aio_groups(cfg, params)
+    elif action == "catalog":
+        list_catalog_items(cfg, params)
+    elif action == "search":
+        search_catalogs(cfg, params)
+    elif action == "seasons":
+        list_series_seasons(cfg, params)
+    elif action == "episodes":
+        list_season_episodes(cfg, params)
+    elif action == "play":
+        play_media(cfg, params)
+    else:
+        list_root_catalogs(cfg, force_refresh=(str(params.get("refresh") or "") == "1"))
+
+
+if __name__ == "__main__":
+    main()
