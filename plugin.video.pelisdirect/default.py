@@ -32,6 +32,7 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 MANIFEST_CACHE_PATH = os.path.join(DATA_DIR, "manifest_cache.json")
 ARTWORK_CACHE_PATH = os.path.join(DATA_DIR, "artwork_cache.json")
 TRAKT_AUTH_PATH = os.path.join(DATA_DIR, "trakt_auth.json")
+TRAKT_WATCHED_LOCAL_PATH = os.path.join(DATA_DIR, "trakt_watched_local.json")
 KODI_LOG_PATH = os.path.join(xbmcvfs.translatePath("special://logpath/"), "kodi.log")
 
 DEFAULT_CONFIG = {
@@ -82,7 +83,7 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False):
+def trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -364,20 +365,95 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
         return None
 
 
+def _load_local_watched_state():
+    empty = {"movie_imdb": [], "movie_tmdb": [], "episodes": []}
+    if not os.path.exists(TRAKT_WATCHED_LOCAL_PATH):
+        return empty
+    try:
+        with open(TRAKT_WATCHED_LOCAL_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                "movie_imdb": [str(x).strip() for x in (data.get("movie_imdb") or []) if str(x).strip()],
+                "movie_tmdb": [str(x).strip() for x in (data.get("movie_tmdb") or []) if str(x).strip()],
+                "episodes": [str(x).strip() for x in (data.get("episodes") or []) if str(x).strip()],
+            }
+    except Exception:
+        pass
+    return empty
+
+
+def _update_local_watched_state(mark_watched, media_id="", media_type="movie", season="", episode=""):
+    info = parse_media_identifiers(media_id=media_id, media_type=media_type, season=season, episode=episode)
+    ids = info.get("ids") if isinstance(info.get("ids"), dict) else {}
+    imdb = str(ids.get("imdb") or "").strip()
+    tmdb = str(ids.get("tmdb") or "").strip()
+    s_num = int(info.get("season") or 0)
+    e_num = int(info.get("episode") or 0)
+
+    state = _load_local_watched_state()
+    m_imdb = set(state["movie_imdb"])
+    m_tmdb = set(state["movie_tmdb"])
+    eps = set(state["episodes"])
+
+    if info.get("is_series") and s_num > 0 and e_num > 0:
+        keys = []
+        if imdb:
+            keys.append(f"{imdb}:{s_num}:{e_num}")
+        if tmdb:
+            keys.append(f"tmdb:{tmdb}:{s_num}:{e_num}")
+        for k in keys:
+            if mark_watched:
+                eps.add(k)
+            else:
+                eps.discard(k)
+    else:
+        if imdb:
+            if mark_watched:
+                m_imdb.add(imdb)
+            else:
+                m_imdb.discard(imdb)
+        if tmdb:
+            if mark_watched:
+                m_tmdb.add(tmdb)
+            else:
+                m_tmdb.discard(tmdb)
+
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(TRAKT_WATCHED_LOCAL_PATH, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "movie_imdb": sorted(m_imdb),
+                    "movie_tmdb": sorted(m_tmdb),
+                    "episodes": sorted(eps),
+                },
+                f,
+                ensure_ascii=False,
+            )
+    except Exception as exc:
+        log(f"Error guardando trakt_watched_local.json: {exc}", xbmc.LOGWARNING)
+
+
 def get_trakt_watched_sets(cfg):
-    """Consulta en memoria los IDs vistos en Trakt (películas y episodios) sin guardar caché en disco."""
+    """Consulta en memoria los IDs vistos en Trakt (películas y episodios) combinados con el estado local."""
     global _TRAKT_WATCHED_MEM
     if isinstance(_TRAKT_WATCHED_MEM, dict):
         return _TRAKT_WATCHED_MEM
 
-    empty_sets = {"movie_imdb": set(), "movie_tmdb": set(), "episodes": set()}
+    local_st = _load_local_watched_state()
+    empty_sets = {
+        "movie_imdb": set(local_st["movie_imdb"]),
+        "movie_tmdb": set(local_st["movie_tmdb"]),
+        "episodes": set(local_st["episodes"]),
+    }
     if not get_trakt_access_token(cfg, notify_missing=False):
         _TRAKT_WATCHED_MEM = empty_sets
         return _TRAKT_WATCHED_MEM
 
-    movie_imdb = set()
-    movie_tmdb = set()
-    episodes_set = set()
+    movie_imdb = set(local_st["movie_imdb"])
+    movie_tmdb = set(local_st["movie_tmdb"])
+    episodes_set = set(local_st["episodes"])
 
     movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False)
     if isinstance(movies_data, list):
@@ -741,6 +817,13 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     endpoint = "/sync/history" if mark_watched else "/sync/history/remove"
     res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
     if res is not None:
+        _update_local_watched_state(
+            mark_watched=mark_watched,
+            media_id=media_id,
+            media_type=media_type,
+            season=season,
+            episode=episode,
+        )
         _TRAKT_WATCHED_MEM = None
         _TRAKT_PLAYBACK_MEM = None
         if not silent:
@@ -752,8 +835,6 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     if not silent:
         notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
     return False
-
-
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
         xbmc.sleep(2500)
@@ -3730,7 +3811,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
+            trigger_kodi_widgets_refresh(delay_ms=300, reload_skin=False)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
