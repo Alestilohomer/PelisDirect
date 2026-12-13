@@ -887,14 +887,15 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
     return found_id
 
 
-def fetch_tmdb_artwork_and_runtime(tmdb_id, is_series=False, need_logo=True, need_runtime=True, imdb_id=""):
+def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
+    """Obtiene y cachea desde TMDb: clearlogo, poster, background, rating, year y runtime_sec."""
     clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
     resolved_from_imdb = False
     if not clean_id and imdb_id:
         clean_id = resolve_tmdb_id_from_imdb(imdb_id, is_series=is_series)
         resolved_from_imdb = bool(clean_id)
     if not clean_id:
-        return "", 0, resolved_from_imdb
+        return {}, resolved_from_imdb
 
     cache = load_artwork_cache()
     ep_type = "tv" if is_series else "movie"
@@ -903,99 +904,129 @@ def fetch_tmdb_artwork_and_runtime(tmdb_id, is_series=False, need_logo=True, nee
 
     entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
     is_fresh = bool(entry) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL
+    has_full = (
+        "clearlogo" in entry
+        and "poster" in entry
+        and "background" in entry
+        and "rating" in entry
+        and "year" in entry
+        and "runtime_sec" in entry
+    )
 
-    has_logo_cached = "clearlogo" in entry
-    has_runtime_cached = "runtime_sec" in entry
-
-    if is_fresh and (not need_logo or has_logo_cached) and (not need_runtime or has_runtime_cached):
-        return (
-            str(entry.get("clearlogo") or "").strip(),
-            int(entry.get("runtime_sec") or 0),
-            resolved_from_imdb,
-        )
+    if is_fresh and has_full:
+        return {
+            "clearlogo": str(entry.get("clearlogo") or "").strip(),
+            "poster": str(entry.get("poster") or "").strip(),
+            "background": str(entry.get("background") or "").strip(),
+            "rating": float(entry.get("rating") or 0.0),
+            "year": int(entry.get("year") or 0),
+            "runtime_sec": int(entry.get("runtime_sec") or 0),
+        }, resolved_from_imdb
 
     logo_url = str(entry.get("clearlogo") or "").strip()
+    poster_url = str(entry.get("poster") or "").strip()
+    bg_url = str(entry.get("background") or "").strip()
+    rating_val = float(entry.get("rating") or 0.0)
+    year_val = int(entry.get("year") or 0)
     runtime_sec = int(entry.get("runtime_sec") or 0)
     dirty = resolved_from_imdb
 
-    if need_logo and (not is_fresh or not has_logo_cached):
-        try:
-            resp = requests.get(
-                f"https://api.themoviedb.org/3/{ep_type}/{clean_id}/images",
-                params={
-                    "api_key": TMDB_PUBLIC_API_KEY,
-                    "include_image_language": "es,en,null",
-                },
-                timeout=5,
-            )
-            if resp.ok:
-                logos = resp.json().get("logos") or []
-                picked_path = ""
-                for lang_pref in ("es", "en", None):
-                    for lg in logos:
-                        if isinstance(lg, dict) and lg.get("iso_639_1") == lang_pref and lg.get("file_path"):
-                            picked_path = str(lg["file_path"]).strip()
-                            break
-                    if picked_path:
-                        break
-                if not picked_path and logos and isinstance(logos[0], dict) and logos[0].get("file_path"):
-                    picked_path = str(logos[0]["file_path"]).strip()
-                logo_url = f"https://image.tmdb.org/t/p/w500{picked_path}" if picked_path else ""
-                dirty = True
-        except Exception as exc:
-            log(f"Error obteniendo clearlogo TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
+    try:
+        resp_d = requests.get(
+            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
+            timeout=6,
+        )
+        if resp_d.ok:
+            d_json = resp_d.json()
+            p_path = str(d_json.get("poster_path") or "").strip()
+            b_path = str(d_json.get("backdrop_path") or "").strip()
+            if p_path:
+                poster_url = f"https://image.tmdb.org/t/p/w500{p_path}"
+            if b_path:
+                bg_url = f"https://image.tmdb.org/t/p/w1280{b_path}"
 
-    if need_runtime and (not is_fresh or not has_runtime_cached):
-        try:
-            resp_d = requests.get(
-                f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
-                params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
-                timeout=5,
-            )
-            if resp_d.ok:
-                d_json = resp_d.json()
-                mins = 0
-                if is_series:
-                    ep_rt = d_json.get("episode_run_time")
-                    if isinstance(ep_rt, list) and ep_rt:
-                        mins = int(ep_rt[0] or 0)
-                    elif isinstance(d_json.get("last_episode_to_air"), dict):
-                        mins = int(d_json["last_episode_to_air"].get("runtime") or 0)
-                else:
-                    mins = int(d_json.get("runtime") or 0)
-                runtime_sec = mins * 60 if mins > 0 else 0
-                dirty = True
-        except Exception as exc:
-            log(f"Error obteniendo duración TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
+            try:
+                va = float(d_json.get("vote_average") or 0.0)
+                if va > 0.0:
+                    rating_val = round(va, 1)
+            except Exception:
+                pass
+
+            date_str = str(d_json.get("release_date") or d_json.get("first_air_date") or "")
+            m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", date_str)
+            if m_yr:
+                year_val = int(m_yr.group(1))
+
+            mins = 0
+            if is_series:
+                ep_rt = d_json.get("episode_run_time")
+                if isinstance(ep_rt, list) and ep_rt:
+                    mins = int(ep_rt[0] or 0)
+                elif isinstance(d_json.get("last_episode_to_air"), dict):
+                    mins = int(d_json["last_episode_to_air"].get("runtime") or 0)
+            else:
+                mins = int(d_json.get("runtime") or 0)
+            if mins > 0:
+                runtime_sec = mins * 60
+            dirty = True
+    except Exception as exc:
+        log(f"Error obteniendo detalle TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
+
+    try:
+        resp_img = requests.get(
+            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}/images",
+            params={
+                "api_key": TMDB_PUBLIC_API_KEY,
+                "include_image_language": "es,en,null",
+            },
+            timeout=5,
+        )
+        if resp_img.ok:
+            logos = resp_img.json().get("logos") or []
+            picked_path = ""
+            for lang_pref in ("es", "en", None):
+                for lg in logos:
+                    if isinstance(lg, dict) and lg.get("iso_639_1") == lang_pref and lg.get("file_path"):
+                        picked_path = str(lg["file_path"]).strip()
+                        break
+                if picked_path:
+                    break
+            if not picked_path and logos and isinstance(logos[0], dict) and logos[0].get("file_path"):
+                picked_path = str(logos[0]["file_path"]).strip()
+            logo_url = f"https://image.tmdb.org/t/p/w500{picked_path}" if picked_path else ""
+            dirty = True
+    except Exception as exc:
+        log(f"Error obteniendo clearlogo TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
+
+    result = {
+        "clearlogo": logo_url,
+        "poster": poster_url,
+        "background": bg_url,
+        "rating": rating_val,
+        "year": year_val,
+        "runtime_sec": runtime_sec,
+    }
 
     if dirty:
         updated_entry = dict(entry)
         updated_entry["ts"] = now
-        if need_logo or has_logo_cached:
-            updated_entry["clearlogo"] = logo_url
-        if need_runtime or has_runtime_cached:
-            updated_entry["runtime_sec"] = runtime_sec
+        updated_entry.update(result)
         cache[cache_key] = updated_entry
 
-    return logo_url, runtime_sec, dirty
+    return result, dirty
 
 
 def fetch_tmdb_clearlogo(tmdb_id, is_series=False):
-    logo_url, _, dirty = fetch_tmdb_artwork_and_runtime(
-        tmdb_id,
-        is_series=is_series,
-        need_logo=True,
-        need_runtime=False,
-    )
-    return logo_url, dirty
+    info, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=is_series)
+    return str(info.get("clearlogo") or "").strip(), dirty
 
 
-def enrich_metas_with_artwork_and_runtime(metas, default_type="movie", max_workers=8):
+def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=8):
     if not isinstance(metas, list) or not metas:
-        return {}, {}
+        return {}
 
-    logos_by_idx = {}
-    runtimes_by_idx = {}
+    enriched_by_idx = {}
     to_fetch = []
     cache = load_artwork_cache()
     now = time.time()
@@ -1006,21 +1037,9 @@ def enrich_metas_with_artwork_and_runtime(metas, default_type="movie", max_worke
 
         item_type = str(meta.get("type") or default_type).strip().lower()
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
-        direct_logo = str(meta.get("logo") or meta.get("clearlogo") or "").strip()
-        existing_dur = extract_duration_seconds(meta)
-
-        if direct_logo:
-            logos_by_idx[idx] = direct_logo
-        if existing_dur > 0:
-            runtimes_by_idx[idx] = existing_dur
-
-        need_logo = not bool(direct_logo)
-        need_runtime = existing_dur <= 0
-        if not need_logo and not need_runtime:
-            continue
-
         tmdb_id = extract_tmdb_id(meta)
         imdb_id = extract_imdb_id(meta)
+
         if not tmdb_id and imdb_id:
             map_cached = cache.get(f"imdb2tmdb:{imdb_id}")
             if isinstance(map_cached, dict) and (now - float(map_cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
@@ -1034,47 +1053,40 @@ def enrich_metas_with_artwork_and_runtime(metas, default_type="movie", max_worke
             cache_key = f"{ep_type}:{tmdb_id}"
             entry = cache.get(cache_key)
             if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL:
-                logo_ok = (not need_logo) or ("clearlogo" in entry)
-                rt_ok = (not need_runtime) or ("runtime_sec" in entry)
-                if logo_ok and rt_ok:
-                    if need_logo and str(entry.get("clearlogo") or "").strip():
-                        logos_by_idx[idx] = str(entry["clearlogo"]).strip()
-                    if need_runtime and int(entry.get("runtime_sec") or 0) > 0:
-                        runtimes_by_idx[idx] = int(entry["runtime_sec"])
+                if "rating" in entry and "runtime_sec" in entry and "poster" in entry:
+                    enriched_by_idx[idx] = {
+                        "clearlogo": str(entry.get("clearlogo") or "").strip(),
+                        "poster": str(entry.get("poster") or "").strip(),
+                        "background": str(entry.get("background") or "").strip(),
+                        "rating": float(entry.get("rating") or 0.0),
+                        "year": int(entry.get("year") or 0),
+                        "runtime_sec": int(entry.get("runtime_sec") or 0),
+                    }
                     continue
 
-        to_fetch.append((idx, tmdb_id, is_series, need_logo, need_runtime, imdb_id))
+        to_fetch.append((idx, tmdb_id, is_series, imdb_id))
 
     if to_fetch:
         cache_dirty = False
         with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as pool:
             future_map = {
-                pool.submit(
-                    fetch_tmdb_artwork_and_runtime,
-                    tid,
-                    ser,
-                    n_logo,
-                    n_rt,
-                    iid,
-                ): idx
-                for idx, tid, ser, n_logo, n_rt, iid in to_fetch
+                pool.submit(fetch_tmdb_full_meta, tid, ser, iid): idx
+                for idx, tid, ser, iid in to_fetch
             }
             for fut in as_completed(future_map):
                 idx = future_map[fut]
                 try:
-                    logo_url, runtime_sec, dirty = fut.result()
+                    info, dirty = fut.result()
                     if dirty:
                         cache_dirty = True
-                    if logo_url:
-                        logos_by_idx[idx] = logo_url
-                    if runtime_sec > 0:
-                        runtimes_by_idx[idx] = runtime_sec
+                    if info:
+                        enriched_by_idx[idx] = info
                 except Exception:
                     pass
         if cache_dirty:
             save_artwork_cache(cache)
 
-    return logos_by_idx, runtimes_by_idx
+    return enriched_by_idx
 
 
 def configure_dialog(prompt_if_missing=False):
@@ -1361,6 +1373,30 @@ def extract_duration_seconds(meta_obj):
     return 0
 
 
+def extract_rating_value(meta_obj):
+    if not isinstance(meta_obj, dict):
+        return 0.0
+    for key in ("imdbRating", "rating", "vote_average"):
+        raw = meta_obj.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            val = float(str(raw).replace(",", "."))
+            if val > 0.0:
+                return round(val, 1)
+        except Exception:
+            pass
+    return 0.0
+
+
+def extract_year_value(meta_obj):
+    if not isinstance(meta_obj, dict):
+        return 0
+    release_info = str(meta_obj.get("releaseInfo") or meta_obj.get("year") or "").strip()
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", release_info)
+    return int(m.group(1)) if m else 0
+
+
 def apply_meta_artwork_and_info(
     list_item,
     meta_obj,
@@ -1368,28 +1404,22 @@ def apply_meta_artwork_and_info(
     clearlogo_url="",
     is_watched=False,
     resume_info=None,
-    override_duration_sec=0,
+    tmdb_info=None,
 ):
     if not isinstance(meta_obj, dict):
         return
 
+    t_info = tmdb_info if isinstance(tmdb_info, dict) else {}
+
     title = str(meta_obj.get("name") or meta_obj.get("title") or "").strip()
     plot = str(meta_obj.get("description") or meta_obj.get("overview") or "").strip()
-    release_info = str(meta_obj.get("releaseInfo") or meta_obj.get("year") or "").strip()
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", release_info)
-    year_val = int(year_match.group(1)) if year_match else 0
 
-    rating_raw = meta_obj.get("imdbRating") or meta_obj.get("rating")
-    rating_val = 0.0
-    try:
-        if rating_raw not in (None, ""):
-            rating_val = float(str(rating_raw).replace(",", "."))
-    except Exception:
-        rating_val = 0.0
+    year_val = int(t_info.get("year") or 0) or extract_year_value(meta_obj)
+    rating_val = float(t_info.get("rating") or 0.0) or extract_rating_value(meta_obj)
+    duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta_obj)
 
     genres = meta_obj.get("genres") if isinstance(meta_obj.get("genres"), list) else []
     clean_genres = [str(g).strip() for g in genres if str(g).strip()]
-    duration_sec = int(override_duration_sec or 0) or extract_duration_seconds(meta_obj)
 
     info_tag = list_item.getVideoInfoTag()
     if title:
@@ -1439,10 +1469,10 @@ def apply_meta_artwork_and_info(
     if uids:
         info_tag.setUniqueIDs(uids, "tmdb" if tmdb_id else "imdb")
 
-    poster = str(meta_obj.get("poster") or "").strip()
-    background = str(meta_obj.get("background") or meta_obj.get("fanart") or "").strip()
+    poster = str(t_info.get("poster") or meta_obj.get("poster") or "").strip()
+    background = str(t_info.get("background") or meta_obj.get("background") or meta_obj.get("fanart") or "").strip()
     thumbnail = str(meta_obj.get("thumbnail") or poster or background).strip()
-    resolved_logo = str(clearlogo_url or meta_obj.get("logo") or meta_obj.get("clearlogo") or "").strip()
+    resolved_logo = str(clearlogo_url or t_info.get("clearlogo") or meta_obj.get("logo") or meta_obj.get("clearlogo") or "").strip()
 
     art = build_art_dict(
         poster=poster,
@@ -1982,7 +2012,7 @@ def get_source_manifest(cfg, source):
 
 
 def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
-    logos_by_idx, runtimes_by_idx = enrich_metas_with_artwork_and_runtime(metas, default_type=default_type)
+    tmdb_by_idx = enrich_metas_with_tmdb(metas, default_type=default_type)
     count = 0
 
     for idx, meta in enumerate(metas):
@@ -1994,13 +2024,14 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         if not item_id:
             continue
 
-        clearlogo_url = logos_by_idx.get(idx, "")
-        poster_url = str(meta.get("poster") or "").strip()
-        bg_url = str(meta.get("background") or meta.get("fanart") or "").strip()
+        t_info = tmdb_by_idx.get(idx) if isinstance(tmdb_by_idx.get(idx), dict) else {}
+        clearlogo_url = str(t_info.get("clearlogo") or "").strip()
+        poster_url = str(t_info.get("poster") or meta.get("poster") or "").strip()
+        bg_url = str(t_info.get("background") or meta.get("background") or meta.get("fanart") or "").strip()
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
         tmdb_id = extract_tmdb_id(meta)
         imdb_id = extract_imdb_id(meta)
-        duration_sec = runtimes_by_idx.get(idx, 0) or extract_duration_seconds(meta)
+        duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
         watched_flag = False
         resume_info = None
@@ -2024,7 +2055,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
             clearlogo_url=clearlogo_url,
             is_watched=watched_flag,
             resume_info=resume_info,
-            override_duration_sec=duration_sec,
+            tmdb_info=t_info,
         )
 
         if is_series:
@@ -2301,17 +2332,18 @@ def list_series_seasons(cfg, params):
 
     meta = fetch_series_meta(cfg, series_id, source=source, meta_type=meta_type)
     videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
-    poster = poster or str(meta.get("poster") or "").strip()
-    background = background or str(meta.get("background") or "").strip()
-    clearlogo = clearlogo or str(meta.get("logo") or meta.get("clearlogo") or "").strip()
-    if not clearlogo:
-        tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
-        if tmdb_id:
-            logo_url, fetched = fetch_tmdb_clearlogo(tmdb_id, is_series=True)
-            if fetched:
-                save_artwork_cache(load_artwork_cache())
-            if logo_url:
-                clearlogo = logo_url
+    tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
+    imdb_id = extract_imdb_id(meta)
+
+    tmdb_full = {}
+    if tmdb_id or imdb_id:
+        tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=True, imdb_id=imdb_id)
+        if dirty:
+            save_artwork_cache(load_artwork_cache())
+
+    poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
+    background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
+    clearlogo = str(clearlogo or tmdb_full.get("clearlogo") or meta.get("logo") or meta.get("clearlogo") or "").strip()
 
     pelis_base_id = extract_pelis_compatible_id(meta, fallback_id=series_id)
 
@@ -2377,26 +2409,21 @@ def list_season_episodes(cfg, params):
 
     meta = fetch_series_meta(cfg, series_id, source=source, meta_type=meta_type)
     videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
-    poster = poster or str(meta.get("poster") or "").strip()
-    background = background or str(meta.get("background") or "").strip()
-    clearlogo = clearlogo or str(meta.get("logo") or meta.get("clearlogo") or "").strip()
-    resolved_base_id = pelis_base_id or extract_pelis_compatible_id(meta, fallback_id=series_id)
     tmdb_id = extract_tmdb_id(meta)
     imdb_id = extract_imdb_id(meta)
 
-    default_ep_duration = extract_duration_seconds(meta)
-    if default_ep_duration <= 0 and (tmdb_id or imdb_id):
-        _, rt_sec, dirty = fetch_tmdb_artwork_and_runtime(
-            tmdb_id,
-            is_series=True,
-            need_logo=False,
-            need_runtime=True,
-            imdb_id=imdb_id,
-        )
+    tmdb_full = {}
+    if tmdb_id or imdb_id:
+        tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=True, imdb_id=imdb_id)
         if dirty:
             save_artwork_cache(load_artwork_cache())
-        if rt_sec > 0:
-            default_ep_duration = rt_sec
+
+    poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
+    background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
+    clearlogo = str(clearlogo or tmdb_full.get("clearlogo") or meta.get("logo") or meta.get("clearlogo") or "").strip()
+    resolved_base_id = pelis_base_id or extract_pelis_compatible_id(meta, fallback_id=series_id)
+
+    default_ep_duration = int(tmdb_full.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
     episodes = [
         v for v in videos
