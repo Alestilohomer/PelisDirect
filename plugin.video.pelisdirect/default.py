@@ -2009,7 +2009,7 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
     return out
 
 
-def _episode_has_streams_fast(cfg, base_id, season_num, ep_num, timeout_sec=3.5):
+def _episode_has_streams_fast(cfg, base_id, season_num, ep_num, timeout_sec=3.0):
     clean_base = clean_val(base_id)
     if not clean_base or season_num <= 0 or ep_num <= 0:
         return False
@@ -2044,7 +2044,7 @@ def _episode_has_streams_fast(cfg, base_id, season_num, ep_num, timeout_sec=3.5)
     return has_any
 
 
-def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, max_workers=12):
+def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, max_workers=2):
     if not episodes or not cfg.get("filter_empty_episodes"):
         return episodes
     if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
@@ -2056,7 +2056,8 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, ma
     def _task(en):
         if en <= 0:
             return en, True
-        return en, _episode_has_streams_fast(cfg, base_id, season_num, en, timeout_sec=3.5)
+        xbmc.sleep(120)
+        return en, _episode_has_streams_fast(cfg, base_id, season_num, en, timeout_sec=3.0)
 
     unique_nums = [n for n in dict.fromkeys(ep_nums) if n > 0]
     if not unique_nums:
@@ -2070,36 +2071,6 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, ma
         ep for ep in episodes
         if results_by_num.get(parse_int_safe(ep.get("episode"), default=0), False)
     ]
-
-
-def _find_next_unwatched_episode(cfg, show_entry, imdb_val, tmdb_num):
-    watched = get_trakt_watched_sets(cfg)
-    seasons = show_entry.get("seasons") if isinstance(show_entry.get("seasons"), list) else []
-    watched_eps = set()
-    for s in seasons:
-        if not isinstance(s, dict):
-            continue
-        sn = parse_int_safe(s.get("number"), default=0)
-        if sn <= 0:
-            continue
-        for e in (s.get("episodes") if isinstance(s.get("episodes"), list) else []):
-            if isinstance(e, dict):
-                en = parse_int_safe(e.get("number"), default=0)
-                if en > 0:
-                    watched_eps.add((sn, en))
-
-    for key_str in watched["episodes"]:
-        parts = key_str.split(":")
-        if len(parts) == 3 and parts[0] == imdb_val and parts[1].isdigit() and parts[2].isdigit():
-            watched_eps.add((int(parts[1]), int(parts[2])))
-        elif len(parts) == 4 and parts[0] == "tmdb" and parts[1] == tmdb_num and parts[2].isdigit() and parts[3].isdigit():
-            watched_eps.add((int(parts[2]), int(parts[3])))
-
-    if not watched_eps:
-        return 1, 1
-
-    max_s, max_e = max(watched_eps)
-    return max_s, max_e + 1
 
 
 def list_trakt_progress(cfg):
@@ -2126,36 +2097,19 @@ def list_trakt_progress(cfg):
         imdb_val = str(ids.get("imdb") or "").strip()
         if tmdb_num or imdb_val:
             specs.append((tmdb_num, True, imdb_val))
-        next_s, next_e = _find_next_unwatched_episode(cfg, entry, imdb_val, tmdb_num)
-        base_probe = imdb_val if imdb_val.startswith("tt") else (f"tmdb:{tmdb_num}" if tmdb_num else sid)
-        raw_rows.append((sid, title, year, tmdb_num, imdb_val, base_probe, next_s, next_e))
+        raw_rows.append((sid, title, year, tmdb_num, imdb_val))
 
     summaries = fetch_tmdb_summaries_parallel(specs)
 
-    new_ep_flags = {}
-    if cfg.get("manifest_url") or cfg.get("reborn_manifest_url"):
-        def _probe_next(row):
-            s_id, _, _, _, _, b_probe, ns, ne = row
-            ok_next = _episode_has_streams_fast(cfg, b_probe, ns, ne, timeout_sec=3.0)
-            if not ok_next and ne > 1:
-                ok_next = _episode_has_streams_fast(cfg, b_probe, ns + 1, 1, timeout_sec=3.0)
-            return s_id, (ok_next, ns, ne)
-
-        with ThreadPoolExecutor(max_workers=min(10, max(1, len(raw_rows)))) as pool:
-            for s_id, info_tuple in pool.map(_probe_next, raw_rows):
-                new_ep_flags[s_id] = info_tuple
-
     metas = []
-    for sid, title, year, tmdb_num, imdb_val, _, _, _ in raw_rows:
+    for sid, title, year, tmdb_num, imdb_val in raw_rows:
         lk = tmdb_num or imdb_val
         t_sum = summaries.get((lk, True), {}) if lk else {}
         es_title = str(t_sum.get("title_es") or "").strip() or title
-        has_new, ns, ne = new_ep_flags.get(sid, (False, 1, 1))
-        display_name = f"{es_title} · [NUEVO {ns}x{ne:02d}]" if has_new else es_title
         metas.append({
             "id": sid,
             "type": "series",
-            "name": display_name,
+            "name": es_title,
             "tmdb_id": tmdb_num,
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
@@ -2404,8 +2358,6 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         item_type = str(meta.get("type") or default_type).strip().lower()
         t_info = tmdb_by_idx.get(idx) if isinstance(tmdb_by_idx.get(idx), dict) else {}
         base_title = str(t_info.get("title_es") or meta.get("name") or meta.get("title") or "Sin título").strip()
-        raw_meta_name = str(meta.get("name") or "").strip()
-        title = raw_meta_name if ("· [NUEVO " in raw_meta_name) else base_title
         if not item_id:
             continue
 
@@ -2431,7 +2383,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
                     duration_sec=duration_sec,
                 )
 
-        li = xbmcgui.ListItem(label=title)
+        li = xbmcgui.ListItem(label=base_title)
         apply_meta_artwork_and_info(
             li,
             meta,
@@ -3034,7 +2986,7 @@ def list_season_episodes(cfg, params):
             base_id=resolved_base_id or series_id,
             episodes=episodes,
             season_num=target_season,
-            max_workers=12,
+            max_workers=2,
         )
 
         if not episodes:
