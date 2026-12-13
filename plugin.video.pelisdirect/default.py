@@ -1996,38 +1996,79 @@ def list_trakt_user_lists(cfg, params):
     section = normalize_section_type(params.get("section"))
     user_slug = str(params.get("user_slug") or "").strip()
     list_slug = str(params.get("list_slug") or "").strip()
+    popular_mode = str(params.get("popular") or "").strip() == "1"
 
     if not user_slug or not list_slug:
-        lists_data = trakt_request("GET", "/users/me/lists", cfg, auth_required=True)
-        if not isinstance(lists_data, list):
-            close_handle(succeeded=False)
+        if popular_mode:
+            pop_data = trakt_request("GET", "/lists/popular", cfg, params={"limit": "40"}, auth_required=False, notify_missing=False)
+            if not isinstance(pop_data, list):
+                close_handle(succeeded=False)
+                return
+
+            for entry in pop_data:
+                if not isinstance(entry, dict):
+                    continue
+                lst = entry.get("list") if isinstance(entry.get("list"), dict) else entry
+                if not isinstance(lst, dict):
+                    continue
+                l_name = str(lst.get("name") or "Lista popular").strip()
+                l_ids = lst.get("ids") if isinstance(lst.get("ids"), dict) else {}
+                l_slug = str(l_ids.get("slug") or l_ids.get("trakt") or "").strip()
+                usr = lst.get("user") if isinstance(lst.get("user"), dict) else {}
+                u_ids = usr.get("ids") if isinstance(usr.get("ids"), dict) else {}
+                u_slug = str(u_ids.get("slug") or usr.get("username") or "").strip()
+                if not l_slug or not u_slug:
+                    continue
+                url = build_plugin_url({
+                    "action": "trakt_lists",
+                    "user_slug": u_slug,
+                    "list_slug": l_slug,
+                    "section": section,
+                })
+                li = xbmcgui.ListItem(label=f"{l_name} ({u_slug})")
+                xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+            xbmcplugin.setContent(HANDLE, "files")
+            close_handle(succeeded=True, cache_to_disc=False)
             return
 
-        for lst in lists_data:
-            if not isinstance(lst, dict):
-                continue
-            l_name = str(lst.get("name") or "Lista").strip()
-            l_ids = lst.get("ids") if isinstance(lst.get("ids"), dict) else {}
-            l_slug = str(l_ids.get("slug") or l_ids.get("trakt") or "").strip()
-            usr = lst.get("user") if isinstance(lst.get("user"), dict) else {}
-            u_ids = usr.get("ids") if isinstance(usr.get("ids"), dict) else {}
-            u_slug = str(u_ids.get("slug") or usr.get("username") or "me").strip()
-            if not l_slug:
-                continue
-            url = build_plugin_url({
-                "action": "trakt_lists",
-                "user_slug": u_slug,
-                "list_slug": l_slug,
-                "section": section,
-            })
-            li = xbmcgui.ListItem(label=l_name)
-            xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+        pop_folder_url = build_plugin_url({
+            "action": "trakt_lists",
+            "popular": "1",
+            "section": section,
+        })
+        li_pop = xbmcgui.ListItem(label="Listas públicas populares")
+        xbmcplugin.addDirectoryItem(HANDLE, pop_folder_url, li_pop, isFolder=True)
+
+        lists_data = trakt_request("GET", "/users/me/lists", cfg, auth_required=True)
+        if isinstance(lists_data, list):
+            for lst in lists_data:
+                if not isinstance(lst, dict):
+                    continue
+                l_name = str(lst.get("name") or "Lista").strip()
+                l_ids = lst.get("ids") if isinstance(lst.get("ids"), dict) else {}
+                l_slug = str(l_ids.get("slug") or l_ids.get("trakt") or "").strip()
+                usr = lst.get("user") if isinstance(lst.get("user"), dict) else {}
+                u_ids = usr.get("ids") if isinstance(usr.get("ids"), dict) else {}
+                u_slug = str(u_ids.get("slug") or usr.get("username") or "me").strip()
+                if not l_slug:
+                    continue
+                url = build_plugin_url({
+                    "action": "trakt_lists",
+                    "user_slug": u_slug,
+                    "list_slug": l_slug,
+                    "section": section,
+                })
+                li = xbmcgui.ListItem(label=l_name)
+                xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
 
         xbmcplugin.setContent(HANDLE, "files")
         close_handle(succeeded=True, cache_to_disc=False)
         return
 
     items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=True)
+    if not isinstance(items_data, list):
+        items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=False, notify_missing=False)
     if not isinstance(items_data, list) and user_slug != "me":
         items_data = trakt_request("GET", f"/users/me/lists/{list_slug}/items", cfg, auth_required=True)
     if not isinstance(items_data, list):
