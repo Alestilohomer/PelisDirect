@@ -901,6 +901,47 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
     return found_id
 
 
+def _pick_best_clearlogo_path(logos):
+    if not isinstance(logos, list) or not logos:
+        return ""
+
+    valid = []
+    for lg in logos:
+        if not isinstance(lg, dict):
+            continue
+        fp = str(lg.get("file_path") or "").strip()
+        if not fp:
+            continue
+        lang = str(lg.get("iso_639_1") or "").strip().lower()
+        vote = 0.0
+        try:
+            vote = float(lg.get("vote_average") or 0.0)
+        except Exception:
+            vote = 0.0
+        aspect = 0.0
+        try:
+            aspect = float(lg.get("aspect_ratio") or 0.0)
+        except Exception:
+            aspect = 0.0
+        valid.append((fp, lang, vote, aspect))
+
+    if not valid:
+        return ""
+
+    es_logos = [item for item in valid if item[1] in ("es", "es-es")]
+    if es_logos:
+        es_logos.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
+        return es_logos[0][0]
+
+    en_logos = [item for item in valid if item[1] == "en"]
+    if en_logos:
+        en_logos.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
+        return en_logos[0][0]
+
+    valid.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
+    return valid[0][0]
+
+
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     """Obtiene y cachea desde TMDb en una sola petición: title_es, clearlogo, poster, background, rating, year, runtime_sec y genres."""
     clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
@@ -958,7 +999,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
                 "api_key": TMDB_PUBLIC_API_KEY,
                 "language": "es-ES",
                 "append_to_response": "images",
-                "include_image_language": "es,en,null",
+                "include_image_language": "es-ES,es,en,null",
             },
             timeout=4.0,
         )
@@ -1012,16 +1053,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
 
             imgs = d_json.get("images") if isinstance(d_json.get("images"), dict) else {}
             logos = imgs.get("logos") if isinstance(imgs.get("logos"), list) else []
-            picked_path = ""
-            for lang_pref in ("es", "en", None):
-                for lg in logos:
-                    if isinstance(lg, dict) and lg.get("iso_639_1") == lang_pref and lg.get("file_path"):
-                        picked_path = str(lg["file_path"]).strip()
-                        break
-                if picked_path:
-                    break
-            if not picked_path and logos and isinstance(logos[0], dict) and logos[0].get("file_path"):
-                picked_path = str(logos[0]["file_path"]).strip()
+            picked_path = _pick_best_clearlogo_path(logos)
             logo_url = f"https://image.tmdb.org/t/p/w500{picked_path}" if picked_path else ""
             dirty = True
     except Exception as exc:
@@ -2648,7 +2680,7 @@ def list_series_seasons(cfg, params):
             li = xbmcgui.ListItem(label=label)
             info_tag = li.getVideoInfoTag()
             info_tag.setTitle(label)
-            info_tag.setTVShowTitle(series_title)
+            info_tag.setTvShowTitle(series_title)
             info_tag.setSeason(s_num)
             info_tag.setMediaType("season")
             art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
@@ -2755,7 +2787,7 @@ def list_season_episodes(cfg, params):
             li.setProperty("IsPlayable", "true")
             info_tag = li.getVideoInfoTag()
             info_tag.setTitle(display_label)
-            info_tag.setTVShowTitle(series_title)
+            info_tag.setTvShowTitle(series_title)
             info_tag.setSeason(target_season)
             if ep_num > 0:
                 info_tag.setEpisode(ep_num)
