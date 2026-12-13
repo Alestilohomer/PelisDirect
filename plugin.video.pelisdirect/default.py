@@ -81,18 +81,23 @@ def close_handle(succeeded=False, cache_to_disc=False):
             pass
 
 
-def trigger_kodi_widgets_refresh():
-    try:
-        xbmc.executebuiltin("Container.Refresh")
-    except Exception:
-        pass
-    try:
-        win = xbmcgui.Window(10000)
-        ts = str(int(time.time()))
-        win.setProperty("Widgets.Reload", ts)
-        win.setProperty("TMDbHelper.Widgets.Reload", ts)
-    except Exception:
-        pass
+def trigger_kodi_widgets_refresh(delay_ms=250):
+    def _do_refresh():
+        if delay_ms > 0:
+            xbmc.sleep(int(delay_ms))
+        try:
+            win = xbmcgui.Window(10000)
+            ts = str(int(time.time() * 1000))
+            win.setProperty("Widgets.Reload", ts)
+            win.setProperty("TMDbHelper.Widgets.Reload", ts)
+        except Exception:
+            pass
+        try:
+            xbmc.executebuiltin("Container.Refresh")
+        except Exception:
+            pass
+
+    threading.Thread(target=_do_refresh, daemon=True).start()
 
 
 def build_art_dict(poster="", background="", clearlogo="", thumb=""):
@@ -2073,8 +2078,6 @@ def _find_next_unwatched_episode(cfg, show_entry, imdb_val, tmdb_num):
                 if en > 0:
                     watched_eps.add((sn, en))
 
-    for (s_num, e_num) in list(watched_eps):
-        pass
     for key_str in watched["episodes"]:
         parts = key_str.split(":")
         if len(parts) == 3 and parts[0] == imdb_val and parts[1].isdigit() and parts[2].isdigit():
@@ -3734,7 +3737,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh()
+            trigger_kodi_widgets_refresh(delay_ms=300)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
