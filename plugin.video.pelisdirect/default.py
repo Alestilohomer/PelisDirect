@@ -46,8 +46,6 @@ DEFAULT_CONFIG = {
     "resolve_unrestricted": False,
     "show_filter_in_catalogs": False,
     "filter_empty_episodes": True,
-    "trakt_client_id": "",
-    "trakt_client_secret": "",
 }
 
 REBORN_SEARCH_IDS = {"reborn-movies", "reborn-series"}
@@ -262,8 +260,10 @@ def load_config():
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", False))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
                 cfg["filter_empty_episodes"] = bool(data.get("filter_empty_episodes", True))
-                cfg["trakt_client_id"] = str(data.get("trakt_client_id") or "").strip()
-                cfg["trakt_client_secret"] = str(data.get("trakt_client_secret") or "").strip()
+                if str(data.get("trakt_client_id") or "").strip():
+                    cfg["trakt_client_id"] = str(data.get("trakt_client_id") or "").strip()
+                if str(data.get("trakt_client_secret") or "").strip():
+                    cfg["trakt_client_secret"] = str(data.get("trakt_client_secret") or "").strip()
         except Exception as exc:
             log(f"Error leyendo config.json: {exc}", xbmc.LOGWARNING)
     return cfg
@@ -277,14 +277,12 @@ def save_config(cfg):
         "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", False)),
         "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
         "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
-        "trakt_client_id": str(cfg.get("trakt_client_id") or "").strip(),
-        "trakt_client_secret": str(cfg.get("trakt_client_secret") or "").strip(),
     }
     return _atomic_write_json(CONFIG_PATH, clean_cfg)
 
 
 def get_effective_trakt_client_id(cfg):
-    custom_id = str(cfg.get("trakt_client_id") or "").strip()
+    custom_id = str((cfg or {}).get("trakt_client_id") or "").strip()
     return custom_id or DEFAULT_TRAKT_CLIENT_ID
 
 
@@ -310,7 +308,7 @@ def refresh_trakt_token_if_needed(cfg, auth):
     created_at = float(auth.get("created_at") or 0)
     expires_in = float(auth.get("expires_in") or 0)
     client_id = get_effective_trakt_client_id(cfg)
-    client_secret = str(cfg.get("trakt_client_secret") or "").strip()
+    client_secret = str((cfg or {}).get("trakt_client_secret") or "").strip()
 
     if not token:
         return ""
@@ -605,7 +603,7 @@ def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is
 
 def authorize_trakt_dialog(cfg):
     client_id = get_effective_trakt_client_id(cfg)
-    client_secret = str(cfg.get("trakt_client_secret") or "").strip()
+    client_secret = str((cfg or {}).get("trakt_client_secret") or "").strip()
 
     try:
         resp = requests.post(
