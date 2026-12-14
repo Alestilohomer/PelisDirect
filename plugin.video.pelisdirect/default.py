@@ -126,7 +126,7 @@ def _atomic_write_json(target_path, data):
                 pass
 
 
-def trigger_kodi_widgets_refresh(delay_ms=200, reload_skin=False):
+def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
     def _do_refresh():
         if delay_ms > 0:
             xbmc.sleep(int(delay_ms))
@@ -381,7 +381,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
             headers=headers,
             params=params,
             json=payload,
-            timeout=6,
+            timeout=10,
         )
         resp.raise_for_status()
         if resp.text:
@@ -512,6 +512,8 @@ def get_trakt_watched_sets(cfg):
                 prev = show_stats.get(bk)
                 if not prev or stat_obj["watched"] >= prev.get("watched", 0):
                     show_stats[bk] = stat_obj
+
+    log(f"Trakt watched cargado: {len(movie_imdb) + len(movie_tmdb)} pelis, {len(shows_data) if isinstance(shows_data, list) else 0} series, {len(episodes_set)} claves episodio")
 
     _TRAKT_WATCHED_MEM = {
         "movie_imdb": movie_imdb,
@@ -1634,12 +1636,26 @@ def apply_episode_counts_to_listitem(list_item, watched_count=0, total_count=0):
         return
     eff_total = max(t, w)
     unwatched = max(0, eff_total - w)
+    is_full = (w > 0 and eff_total > 0 and w >= eff_total)
+    props = {
+        "TotalEpisodes": str(eff_total),
+        "WatchedEpisodes": str(w),
+        "UnWatchedEpisodes": str(unwatched),
+    }
+    if is_full:
+        props["PlayCount"] = "1"
+        props["Overlay"] = "5"
+    elif w > 0:
+        pct = max(1, min(99, int(round((w / float(eff_total)) * 100.0))))
+        props["PercentPlayed"] = str(pct)
+        props["percentplayed"] = str(pct)
+        props["IsResumable"] = "true"
+        try:
+            list_item.getVideoInfoTag().setProgressPercentage(float(pct))
+        except Exception:
+            pass
     try:
-        list_item.setProperties({
-            "TotalEpisodes": str(eff_total),
-            "WatchedEpisodes": str(w),
-            "UnWatchedEpisodes": str(unwatched),
-        })
+        list_item.setProperties(props)
     except Exception:
         pass
 
@@ -1689,6 +1705,10 @@ def apply_meta_artwork_and_info(
         info_tag.setDuration(duration_sec)
     if is_watched:
         info_tag.setPlaycount(1)
+        try:
+            list_item.setProperties({"PlayCount": "1", "Overlay": "5"})
+        except Exception:
+            pass
     elif isinstance(resume_info, dict) and float(resume_info.get("progress") or 0.0) > 0.0:
         pct = float(resume_info["progress"])
         tot_sec = float(duration_sec or resume_info.get("total_sec") or 5400.0)
@@ -3284,6 +3304,10 @@ def list_season_episodes(cfg, params):
                     info_tag.setYear(yr)
             if ep_watched:
                 info_tag.setPlaycount(1)
+                try:
+                    li.setProperties({"PlayCount": "1", "Overlay": "5"})
+                except Exception:
+                    pass
             elif isinstance(ep_resume, dict) and float(ep_resume.get("progress") or 0.0) > 0.0:
                 pct = float(ep_resume["progress"])
                 tot_sec = float(duration_sec or ep_resume.get("total_sec") or 2700.0)
@@ -3914,7 +3938,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=200, reload_skin=False)
+            trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
