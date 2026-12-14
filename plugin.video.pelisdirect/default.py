@@ -455,14 +455,7 @@ def get_trakt_watched_sets(cfg):
             if tmdb:
                 movie_tmdb.add(tmdb)
 
-    shows_data = trakt_request(
-        "GET",
-        "/sync/watched/shows",
-        cfg,
-        params={"extended": "full"},
-        auth_required=True,
-        notify_missing=False,
-    )
+    shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False)
     if isinstance(shows_data, list):
         for entry in shows_data:
             if not isinstance(entry, dict):
@@ -486,13 +479,11 @@ def get_trakt_watched_sets(cfg):
             for s in seasons:
                 if not isinstance(s, dict):
                     continue
-                s_num = int(s.get("number") or 0)
+                s_num = parse_int_safe(s.get("number"), default=0)
                 eps = s.get("episodes") if isinstance(s.get("episodes"), list) else []
                 ep_count_in_season = 0
                 for e in eps:
-                    if not isinstance(e, dict):
-                        continue
-                    e_num = int(e.get("number") or 0)
+                    e_num = parse_int_safe(e.get("number") if isinstance(e, dict) else e, default=0)
                     if s_num > 0 and e_num > 0:
                         ep_count_in_season += 1
                         total_watched_regular += 1
@@ -2236,10 +2227,11 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, ma
         for en, ok in pool.map(_task, unique_nums):
             results_by_num[en] = ok
 
-    return [
+    filtered = [
         ep for ep in episodes
         if results_by_num.get(parse_int_safe(ep.get("episode"), default=0), False)
     ]
+    return filtered if filtered else episodes
 
 
 def list_trakt_progress(cfg):
