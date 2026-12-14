@@ -427,7 +427,7 @@ def get_trakt_watched_sets(cfg):
     empty_sets = {
         "movie_imdb": set(),
         "movie_tmdb": set(),
-        "show_stats": {},
+        "show_watched": {},
         "season_watched": {},
         "episodes": set(),
     }
@@ -437,7 +437,7 @@ def get_trakt_watched_sets(cfg):
 
     movie_imdb = set()
     movie_tmdb = set()
-    show_stats = {}
+    show_watched = {}
     season_watched = {}
     episodes_set = set()
 
@@ -506,41 +506,30 @@ def get_trakt_watched_sets(cfg):
                             ep_count_in_season,
                         )
 
-            sh_aired = parse_int_safe(sh.get("aired_episodes") or entry.get("aired_episodes"), default=0)
-            stat_obj = {"watched": total_watched_regular, "aired": sh_aired}
             for bk in base_keys:
-                prev = show_stats.get(bk)
-                if not prev or stat_obj["watched"] >= prev.get("watched", 0):
-                    show_stats[bk] = stat_obj
+                show_watched[bk] = max(show_watched.get(bk, 0), total_watched_regular)
 
     log(f"Trakt watched cargado: {len(movie_imdb) + len(movie_tmdb)} pelis, {len(shows_data) if isinstance(shows_data, list) else 0} series, {len(episodes_set)} claves episodio")
 
     _TRAKT_WATCHED_MEM = {
         "movie_imdb": movie_imdb,
         "movie_tmdb": movie_tmdb,
-        "show_stats": show_stats,
+        "show_watched": show_watched,
         "season_watched": season_watched,
         "episodes": episodes_set,
     }
     return _TRAKT_WATCHED_MEM
 
 
-def get_show_watch_progress(cfg, media_id="", imdb_id="", tmdb_id="", title="", total_aired_hint=0):
-    """Devuelve (watched_count, total_count) para una serie completa."""
+def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
     watched = get_trakt_watched_sets(cfg)
     keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
     best_w = 0
-    best_a = int(total_aired_hint or 0)
     for k in keys:
-        st = watched["show_stats"].get(k)
-        if isinstance(st, dict):
-            w = int(st.get("watched") or 0)
-            a = int(st.get("aired") or 0)
-            if w > best_w:
-                best_w = w
-            if a > 0 and best_a <= 0:
-                best_a = a
-    return best_w, best_a
+        w = int(watched["show_watched"].get(k) or 0)
+        if w > best_w:
+            best_w = w
+    return best_w
 
 
 def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", season=0):
@@ -607,15 +596,15 @@ def is_item_watched_in_trakt(
         tot = int(total_episodes or 0)
         return (w_cnt > 0 and tot > 0 and w_cnt >= tot)
 
-    w_show, a_show = get_show_watch_progress(
+    w_show = get_show_watched_count(
         cfg,
         media_id=media_id,
         imdb_id=imdb_id,
         tmdb_id=tmdb_id,
         title=title,
-        total_aired_hint=total_episodes,
     )
-    return (w_show > 0 and a_show > 0 and w_show >= a_show)
+    tot = int(total_episodes or 0)
+    return (w_show > 0 and tot > 0 and w_show >= tot)
 
 
 def get_trakt_playback_map(cfg):
@@ -2564,16 +2553,9 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
                 if parse_int_safe(k_s, default=-1) > 0 and isinstance(s_val, dict):
                     show_total_eps += parse_int_safe(s_val.get("episode_count"), default=0)
 
-            show_watched_eps, trakt_aired = get_show_watch_progress(
-                cfg,
-                media_id=item_id,
-                imdb_id=imdb_id,
-                tmdb_id=tmdb_id,
-                title=orig_title,
-                total_aired_hint=show_total_eps,
-            )
-            if trakt_aired > 0:
-                show_total_eps = trakt_aired
+            w_orig = get_show_watched_count(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=orig_title)
+            w_es = get_show_watched_count(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=base_title)
+            show_watched_eps = max(w_orig, w_es)
             watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
         else:
             watched_flag = is_item_watched_in_trakt(
@@ -3107,14 +3089,9 @@ def list_series_seasons(cfg, params):
                 sub_parts.append(f"{ep_total} episodios")
             sub_label = " · ".join(sub_parts)
 
-            s_watched_cnt = get_season_watched_count(
-                cfg,
-                media_id=pelis_base_id or series_id,
-                imdb_id=imdb_id,
-                tmdb_id=tmdb_id,
-                title=orig_show_title,
-                season=s_num,
-            )
+            w_orig = get_season_watched_count(cfg, media_id=pelis_base_id or series_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=orig_show_title, season=s_num)
+            w_es = get_season_watched_count(cfg, media_id=pelis_base_id or series_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=series_title_es, season=s_num)
+            s_watched_cnt = max(w_orig, w_es)
             season_watched = (s_watched_cnt > 0 and ep_total > 0 and s_watched_cnt >= ep_total)
 
             url = build_plugin_url({
@@ -3251,15 +3228,27 @@ def list_season_episodes(cfg, params):
             if ep_rating <= 0.0:
                 ep_rating = show_rating
 
-            ep_watched = is_item_watched_in_trakt(
-                cfg,
-                media_id=resolved_base_id or series_id,
-                imdb_id=imdb_id,
-                tmdb_id=tmdb_id,
-                title=orig_show_title,
-                is_series=True,
-                season=target_season,
-                episode=ep_num,
+            ep_watched = (
+                is_item_watched_in_trakt(
+                    cfg,
+                    media_id=resolved_base_id or series_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    title=orig_show_title,
+                    is_series=True,
+                    season=target_season,
+                    episode=ep_num,
+                )
+                or is_item_watched_in_trakt(
+                    cfg,
+                    media_id=resolved_base_id or series_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    title=series_title_es,
+                    is_series=True,
+                    season=target_season,
+                    episode=ep_num,
+                )
             )
             ep_resume = None
             if not ep_watched:
