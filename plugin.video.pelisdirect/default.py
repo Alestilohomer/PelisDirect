@@ -214,6 +214,12 @@ def normalize_section_type(raw_type):
     return "movie"
 
 
+def normalize_title_key(raw_title):
+    s = re.sub(r"\s*\(\d{4}\)\s*$", "", str(raw_title or "")).strip().lower()
+    s = re.sub(r"[^a-z0-9áéíóúüñ]+", "", s)
+    return s
+
+
 def parse_int_safe(val, default=-1):
     if val is None or isinstance(val, bool):
         return default
@@ -375,7 +381,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
             headers=headers,
             params=params,
             json=payload,
-            timeout=5,
+            timeout=6,
         )
         resp.raise_for_status()
         if resp.text:
@@ -386,8 +392,34 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
         return None
 
 
+def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
+    keys = []
+    clean_mid = clean_val(media_id)
+    clean_imdb = clean_val(imdb_id)
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    clean_trakt = ""
+
+    if clean_mid.startswith("tt"):
+        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
+    elif clean_mid.startswith("tmdb:"):
+        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+    elif clean_mid.startswith("trakt:"):
+        clean_trakt = re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+
+    if clean_imdb:
+        keys.append(clean_imdb)
+    if clean_tmdb:
+        keys.append(f"tmdb:{clean_tmdb}")
+    if clean_trakt:
+        keys.append(f"trakt:{clean_trakt}")
+    t_key = normalize_title_key(title)
+    if t_key:
+        keys.append(f"title:{t_key}")
+    return keys
+
+
 def get_trakt_watched_sets(cfg):
-    """Consulta en memoria los IDs vistos en Trakt (películas, series, temporadas y episodios)."""
+    """Consulta en memoria los IDs y conteos de episodios vistos en Trakt."""
     global _TRAKT_WATCHED_MEM
     if isinstance(_TRAKT_WATCHED_MEM, dict):
         return _TRAKT_WATCHED_MEM
@@ -395,8 +427,8 @@ def get_trakt_watched_sets(cfg):
     empty_sets = {
         "movie_imdb": set(),
         "movie_tmdb": set(),
-        "show_completed": set(),
-        "seasons_completed": set(),
+        "show_stats": {},
+        "season_watched": {},
         "episodes": set(),
     }
     if not get_trakt_access_token(cfg, notify_missing=False):
@@ -405,8 +437,8 @@ def get_trakt_watched_sets(cfg):
 
     movie_imdb = set()
     movie_tmdb = set()
-    show_completed = set()
-    seasons_completed = set()
+    show_stats = {}
+    season_watched = {}
     episodes_set = set()
 
     movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False)
@@ -423,7 +455,14 @@ def get_trakt_watched_sets(cfg):
             if tmdb:
                 movie_tmdb.add(tmdb)
 
-    shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False)
+    shows_data = trakt_request(
+        "GET",
+        "/sync/watched/shows",
+        cfg,
+        params={"extended": "full"},
+        auth_required=True,
+        notify_missing=False,
+    )
     if isinstance(shows_data, list):
         for entry in shows_data:
             if not isinstance(entry, dict):
@@ -433,70 +472,109 @@ def get_trakt_watched_sets(cfg):
             imdb = str(ids.get("imdb") or "").strip()
             tmdb = str(ids.get("tmdb") or "").strip()
             trakt_id = str(ids.get("trakt") or "").strip()
+            sh_title = str(sh.get("title") or "").strip()
+
+            base_keys = _build_show_lookup_keys(
+                imdb_id=imdb,
+                tmdb_id=tmdb,
+                media_id=f"trakt:{trakt_id}" if trakt_id else "",
+                title=sh_title,
+            )
             seasons = entry.get("seasons") if isinstance(entry.get("seasons"), list) else []
 
-            total_watched_eps = 0
+            total_watched_regular = 0
             for s in seasons:
                 if not isinstance(s, dict):
                     continue
                 s_num = int(s.get("number") or 0)
                 eps = s.get("episodes") if isinstance(s.get("episodes"), list) else []
-                s_aired = parse_int_safe(s.get("aired_episodes"), default=0)
-                s_comp = parse_int_safe(s.get("completed"), default=len(eps))
-                if s_num > 0 and ((s_aired > 0 and s_comp >= s_aired) or (s_aired <= 0 and len(eps) > 0)):
-                    if imdb:
-                        seasons_completed.add(f"{imdb}:{s_num}")
-                    if tmdb:
-                        seasons_completed.add(f"tmdb:{tmdb}:{s_num}")
-                    if trakt_id:
-                        seasons_completed.add(f"trakt:{trakt_id}:{s_num}")
-
+                ep_count_in_season = 0
                 for e in eps:
                     if not isinstance(e, dict):
                         continue
                     e_num = int(e.get("number") or 0)
                     if s_num > 0 and e_num > 0:
-                        total_watched_eps += 1
-                        if imdb:
-                            episodes_set.add(f"{imdb}:{s_num}:{e_num}")
-                        if tmdb:
-                            episodes_set.add(f"tmdb:{tmdb}:{s_num}:{e_num}")
-                        if trakt_id:
-                            episodes_set.add(f"trakt:{trakt_id}:{s_num}:{e_num}")
+                        ep_count_in_season += 1
+                        total_watched_regular += 1
+                        for bk in base_keys:
+                            episodes_set.add(f"{bk}:{s_num}:{e_num}")
+
+                if s_num > 0 and ep_count_in_season > 0:
+                    for bk in base_keys:
+                        season_watched[f"{bk}:{s_num}"] = max(
+                            season_watched.get(f"{bk}:{s_num}", 0),
+                            ep_count_in_season,
+                        )
 
             sh_aired = parse_int_safe(sh.get("aired_episodes") or entry.get("aired_episodes"), default=0)
-            sh_comp = parse_int_safe(entry.get("completed"), default=total_watched_eps)
-            if (sh_aired > 0 and sh_comp >= sh_aired) or (sh_aired <= 0 and total_watched_eps > 0 and len(seasons) > 0):
-                if imdb:
-                    show_completed.add(imdb)
-                if tmdb:
-                    show_completed.add(f"tmdb:{tmdb}")
-                if trakt_id:
-                    show_completed.add(f"trakt:{trakt_id}")
+            stat_obj = {"watched": total_watched_regular, "aired": sh_aired}
+            for bk in base_keys:
+                prev = show_stats.get(bk)
+                if not prev or stat_obj["watched"] >= prev.get("watched", 0):
+                    show_stats[bk] = stat_obj
 
     _TRAKT_WATCHED_MEM = {
         "movie_imdb": movie_imdb,
         "movie_tmdb": movie_tmdb,
-        "show_completed": show_completed,
-        "seasons_completed": seasons_completed,
+        "show_stats": show_stats,
+        "season_watched": season_watched,
         "episodes": episodes_set,
     }
     return _TRAKT_WATCHED_MEM
 
 
-def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
+def get_show_watch_progress(cfg, media_id="", imdb_id="", tmdb_id="", title="", total_aired_hint=0):
+    """Devuelve (watched_count, total_count) para una serie completa."""
+    watched = get_trakt_watched_sets(cfg)
+    keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
+    best_w = 0
+    best_a = int(total_aired_hint or 0)
+    for k in keys:
+        st = watched["show_stats"].get(k)
+        if isinstance(st, dict):
+            w = int(st.get("watched") or 0)
+            a = int(st.get("aired") or 0)
+            if w > best_w:
+                best_w = w
+            if a > 0 and best_a <= 0:
+                best_a = a
+    return best_w, best_a
+
+
+def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", season=0):
+    s_num = int(season or 0)
+    if s_num <= 0:
+        return 0
+    watched = get_trakt_watched_sets(cfg)
+    keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
+    best_cnt = 0
+    for k in keys:
+        cnt = int(watched["season_watched"].get(f"{k}:{s_num}") or 0)
+        if cnt > best_cnt:
+            best_cnt = cnt
+    return best_cnt
+
+
+def is_item_watched_in_trakt(
+    cfg,
+    media_id="",
+    imdb_id="",
+    tmdb_id="",
+    title="",
+    is_series=False,
+    season=0,
+    episode=0,
+    total_episodes=0,
+):
     watched = get_trakt_watched_sets(cfg)
     clean_mid = clean_val(media_id)
     clean_imdb = clean_val(imdb_id)
     clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    clean_trakt = ""
 
     if clean_mid.startswith("tt"):
         clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
     elif clean_mid.startswith("tmdb:"):
         clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
-    elif clean_mid.startswith("trakt:"):
-        clean_trakt = re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
 
     if not is_series:
         if clean_imdb and clean_imdb in watched["movie_imdb"]:
@@ -507,32 +585,35 @@ def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", is_series
 
     s_num = int(season or 0)
     e_num = int(episode or 0)
+    keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
 
     if s_num > 0 and e_num > 0:
-        if clean_imdb and f"{clean_imdb}:{s_num}:{e_num}" in watched["episodes"]:
-            return True
-        if clean_tmdb and f"tmdb:{clean_tmdb}:{s_num}:{e_num}" in watched["episodes"]:
-            return True
-        if clean_trakt and f"trakt:{clean_trakt}:{s_num}:{e_num}" in watched["episodes"]:
-            return True
+        for k in keys:
+            if f"{k}:{s_num}:{e_num}" in watched["episodes"]:
+                return True
         return False
 
     if s_num > 0 and e_num <= 0:
-        if clean_imdb and f"{clean_imdb}:{s_num}" in watched["seasons_completed"]:
-            return True
-        if clean_tmdb and f"tmdb:{clean_tmdb}:{s_num}" in watched["seasons_completed"]:
-            return True
-        if clean_trakt and f"trakt:{clean_trakt}:{s_num}" in watched["seasons_completed"]:
-            return True
-        return False
+        w_cnt = get_season_watched_count(
+            cfg,
+            media_id=media_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            title=title,
+            season=s_num,
+        )
+        tot = int(total_episodes or 0)
+        return (w_cnt > 0 and tot > 0 and w_cnt >= tot)
 
-    if clean_imdb and clean_imdb in watched["show_completed"]:
-        return True
-    if clean_tmdb and f"tmdb:{clean_tmdb}" in watched["show_completed"]:
-        return True
-    if clean_trakt and f"trakt:{clean_trakt}" in watched["show_completed"]:
-        return True
-    return False
+    w_show, a_show = get_show_watch_progress(
+        cfg,
+        media_id=media_id,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        title=title,
+        total_aired_hint=total_episodes,
+    )
+    return (w_show > 0 and a_show > 0 and w_show >= a_show)
 
 
 def get_trakt_playback_map(cfg):
@@ -867,8 +948,6 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     if not silent:
         notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
     return False
-
-
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
         xbmc.sleep(2500)
@@ -1292,6 +1371,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
                         "year": int(entry.get("year") or 0),
                         "runtime_sec": int(entry.get("runtime_sec") or 0),
                         "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
+                        "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
                     }
                     continue
 
@@ -1545,6 +1625,23 @@ def extract_year_value(meta_obj):
     release_info = str(meta_obj.get("releaseInfo") or meta_obj.get("year") or "").strip()
     m = re.search(r"\b(19\d{2}|20\d{2})\b", release_info)
     return int(m.group(1)) if m else 0
+
+
+def apply_episode_counts_to_listitem(list_item, watched_count=0, total_count=0):
+    w = int(watched_count or 0)
+    t = int(total_count or 0)
+    if t <= 0 and w <= 0:
+        return
+    eff_total = max(t, w)
+    unwatched = max(0, eff_total - w)
+    try:
+        list_item.setProperties({
+            "TotalEpisodes": str(eff_total),
+            "WatchedEpisodes": str(w),
+            "UnWatchedEpisodes": str(unwatched),
+        })
+    except Exception:
+        pass
 
 
 def apply_meta_artwork_and_info(
@@ -2051,6 +2148,7 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
             "year": str(info.get("year") or "") if info.get("year") else "",
             "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "",
             "rating": str(info.get("rating") or "") if info.get("rating") else "",
+            "seasons_meta": info.get("seasons_meta") if isinstance(info.get("seasons_meta"), dict) else {},
         }, dirty
 
     any_dirty = False
@@ -2172,6 +2270,7 @@ def list_trakt_progress(cfg):
             "id": sid,
             "type": "series",
             "name": es_title,
+            "orig_title": title,
             "tmdb_id": tmdb_num,
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
@@ -2242,6 +2341,7 @@ def list_trakt_watchlist(cfg, params):
             "id": mid,
             "type": "series" if is_series else "movie",
             "name": es_title,
+            "orig_title": title,
             "tmdb_id": tmdb_num,
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
@@ -2380,6 +2480,7 @@ def list_trakt_user_lists(cfg, params):
             "id": mid,
             "type": "series" if is_ser else "movie",
             "name": es_title,
+            "orig_title": title,
             "tmdb_id": tmdb_num,
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
@@ -2420,6 +2521,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         item_type = str(meta.get("type") or default_type).strip().lower()
         t_info = tmdb_by_idx.get(idx) if isinstance(tmdb_by_idx.get(idx), dict) else {}
         base_title = str(t_info.get("title_es") or meta.get("name") or meta.get("title") or "Sin título").strip()
+        orig_title = str(meta.get("orig_title") or meta.get("name") or meta.get("title") or base_title).strip()
         if not item_id:
             continue
 
@@ -2431,23 +2533,46 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         imdb_id = extract_imdb_id(meta)
         duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
-        watched_flag = is_item_watched_in_trakt(
-            cfg,
-            media_id=item_id,
-            imdb_id=imdb_id,
-            tmdb_id=tmdb_id,
-            is_series=is_series,
-        )
+        watched_flag = False
         resume_info = None
-        if not is_series and not watched_flag:
-            resume_info = get_trakt_resume_info(
+        show_watched_eps = 0
+        show_total_eps = 0
+
+        if is_series:
+            seasons_m = t_info.get("seasons_meta") if isinstance(t_info.get("seasons_meta"), dict) else {}
+            for k_s, s_val in seasons_m.items():
+                if parse_int_safe(k_s, default=-1) > 0 and isinstance(s_val, dict):
+                    show_total_eps += parse_int_safe(s_val.get("episode_count"), default=0)
+
+            show_watched_eps, trakt_aired = get_show_watch_progress(
                 cfg,
                 media_id=item_id,
                 imdb_id=imdb_id,
                 tmdb_id=tmdb_id,
-                is_series=False,
-                duration_sec=duration_sec,
+                title=orig_title,
+                total_aired_hint=show_total_eps,
             )
+            if trakt_aired > 0:
+                show_total_eps = trakt_aired
+            watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
+        else:
+            watched_flag = is_item_watched_in_trakt(
+                cfg,
+                media_id=item_id,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
+                title=orig_title,
+                is_series=False,
+            )
+            if not watched_flag:
+                resume_info = get_trakt_resume_info(
+                    cfg,
+                    media_id=item_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    is_series=False,
+                    duration_sec=duration_sec,
+                )
 
         li = xbmcgui.ListItem(label=base_title)
         apply_meta_artwork_and_info(
@@ -2461,6 +2586,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
         )
 
         if is_series:
+            apply_episode_counts_to_listitem(li, watched_count=show_watched_eps, total_count=show_total_eps)
             best_series_id = extract_pelis_compatible_id(meta, fallback_id=item_id)
             add_trakt_context_menu(li, media_id=best_series_id, media_type="series", title=base_title)
             target_url = build_plugin_url({
@@ -2884,7 +3010,7 @@ def list_series_seasons(cfg, params):
         meta = fetch_series_meta(cfg, series_id, source=source, meta_type=meta_type, series_title=series_title)
         videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
         tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
-        imdb_id = extract_imdb_id(meta)
+        imdb_id = extract_imdb_id(meta) or (series_id.split(":", 1)[0] if series_id.startswith("tt") else "")
 
         tmdb_full = {}
         if tmdb_id or imdb_id:
@@ -2893,6 +3019,7 @@ def list_series_seasons(cfg, params):
                 save_artwork_cache(load_artwork_cache())
 
         series_title_es = str(tmdb_full.get("title_es") or "").strip() or series_title
+        orig_show_title = str(meta.get("name") or series_title).strip()
         poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
         background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
         clearlogo = str(clearlogo or tmdb_full.get("clearlogo") or meta.get("logo") or meta.get("clearlogo") or "").strip()
@@ -2960,15 +3087,15 @@ def list_series_seasons(cfg, params):
                 sub_parts.append(f"{ep_total} episodios")
             sub_label = " · ".join(sub_parts)
 
-            season_watched = is_item_watched_in_trakt(
+            s_watched_cnt = get_season_watched_count(
                 cfg,
                 media_id=pelis_base_id or series_id,
                 imdb_id=imdb_id,
                 tmdb_id=tmdb_id,
-                is_series=True,
+                title=orig_show_title,
                 season=s_num,
-                episode=0,
             )
+            season_watched = (s_watched_cnt > 0 and ep_total > 0 and s_watched_cnt >= ep_total)
 
             url = build_plugin_url({
                 "action": "episodes",
@@ -2999,6 +3126,7 @@ def list_series_seasons(cfg, params):
             if season_watched:
                 info_tag.setPlaycount(1)
             info_tag.setMediaType("season")
+            apply_episode_counts_to_listitem(li, watched_count=s_watched_cnt, total_count=ep_total)
             add_trakt_context_menu(
                 li,
                 media_id=pelis_base_id or series_id,
@@ -3042,8 +3170,8 @@ def list_season_episodes(cfg, params):
 
         meta = fetch_series_meta(cfg, series_id, source=source, meta_type=meta_type, series_title=series_title)
         videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
-        tmdb_id = extract_tmdb_id(meta)
-        imdb_id = extract_imdb_id(meta)
+        tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
+        imdb_id = extract_imdb_id(meta) or (series_id.split(":", 1)[0] if series_id.startswith("tt") else "")
 
         tmdb_full = {}
         if tmdb_id or imdb_id:
@@ -3052,6 +3180,7 @@ def list_season_episodes(cfg, params):
                 save_artwork_cache(load_artwork_cache())
 
         series_title_es = str(tmdb_full.get("title_es") or "").strip() or series_title
+        orig_show_title = str(meta.get("name") or series_title).strip()
         poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
         background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
         clearlogo = str(clearlogo or tmdb_full.get("clearlogo") or meta.get("logo") or meta.get("clearlogo") or "").strip()
@@ -3107,6 +3236,7 @@ def list_season_episodes(cfg, params):
                 media_id=resolved_base_id or series_id,
                 imdb_id=imdb_id,
                 tmdb_id=tmdb_id,
+                title=orig_show_title,
                 is_series=True,
                 season=target_season,
                 episode=ep_num,
