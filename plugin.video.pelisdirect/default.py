@@ -32,6 +32,8 @@ STREAM_EMPTY_TTL = 1800
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_AUTO_CHECK_SECONDS = 1800
+TRAKT_PAGE_LIMIT = 250
+TRAKT_MAX_PAGES = 200
 DEFAULT_TRAKT_CLIENT_ID = "GpkelFtGwC1LNyBZuQY6egILzJQg4h3uTdOKuubNOn4"
 
 TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
@@ -371,10 +373,10 @@ def get_trakt_access_token(cfg, notify_missing=False):
     return token
 
 
-def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=6.0):
+def trakt_request_with_headers(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=6.0):
     client_id = get_effective_trakt_client_id(cfg)
     if not client_id:
-        return None
+        return None, {}
     headers = {
         "Content-Type": "application/json",
         "trakt-api-version": "2",
@@ -383,7 +385,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
     if auth_required:
         token = get_trakt_access_token(cfg, notify_missing=notify_missing)
         if not token:
-            return None
+            return None, {}
         headers["Authorization"] = f"Bearer {token}"
 
     url = f"{TRAKT_API_URL}{path}"
@@ -400,15 +402,72 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
         dt_ms = int((time.time() - t0) * 1000)
         resp.raise_for_status()
         parsed = resp.json() if resp.text else {}
+        resp_headers = {str(k).lower(): str(v) for k, v in (resp.headers or {}).items()}
         if isinstance(parsed, list):
             diag(f"Trakt {method} {path} -> {resp.status_code} lista de {len(parsed)} items en {dt_ms} ms")
         elif isinstance(parsed, dict):
             diag(f"Trakt {method} {path} -> {resp.status_code} dict({len(parsed)} claves) en {dt_ms} ms")
-        return parsed
+        return parsed, resp_headers
     except Exception as exc:
         dt_ms = int((time.time() - t0) * 1000)
         log(f"Error en petición Trakt {method} {path} ({dt_ms} ms): {exc}", xbmc.LOGERROR)
-        return None
+        return None, {}
+
+
+def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=6.0):
+    parsed, _ = trakt_request_with_headers(
+        method=method,
+        path=path,
+        cfg=cfg,
+        params=params,
+        payload=payload,
+        auth_required=auth_required,
+        notify_missing=notify_missing,
+        timeout_sec=timeout_sec,
+    )
+    return parsed
+
+
+def trakt_fetch_paginated(path, cfg, base_params=None, limit=TRAKT_PAGE_LIMIT, max_pages=TRAKT_MAX_PAGES, timeout_sec=8.0):
+    all_items = []
+    page = 1
+    page_limit = max(1, int(limit or TRAKT_PAGE_LIMIT))
+
+    while page <= max_pages:
+        q_params = dict(base_params or {})
+        q_params["page"] = str(page)
+        q_params["limit"] = str(page_limit)
+
+        data, r_headers = trakt_request_with_headers(
+            "GET",
+            path,
+            cfg,
+            params=q_params,
+            auth_required=True,
+            notify_missing=False,
+            timeout_sec=timeout_sec,
+        )
+
+        if data is None:
+            if page == 1:
+                return None
+            break
+
+        if not isinstance(data, list) or len(data) == 0:
+            break
+
+        all_items.extend(data)
+
+        total_pages_hdr = parse_int_safe(r_headers.get("x-pagination-page-count"), default=0)
+        if total_pages_hdr > 0 and page >= total_pages_hdr:
+            break
+        if len(data) < page_limit:
+            break
+
+        page += 1
+
+    diag(f"Paginación Trakt {path}: {len(all_items)} items totales en {page} página(s)")
+    return all_items
 
 
 def _empty_trakt_db():
@@ -536,13 +595,13 @@ def sync_trakt_database(cfg, show_progress=False, notify_result=False):
             progress = None
 
     acts = trakt_request("GET", "/sync/last_activities", cfg, auth_required=True, notify_missing=False, timeout_sec=6.0)
-    movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False, timeout_sec=8.0)
+    movies_data = trakt_fetch_paginated("/sync/watched/movies", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=8.0)
     if progress is not None:
         progress.update(35, "Consultando series y episodios vistos...")
-    shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False, timeout_sec=8.0)
+    shows_data = trakt_fetch_paginated("/sync/watched/shows", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=8.0)
     if progress is not None:
         progress.update(55, "Consultando progresos de reproducción...")
-    pb_data = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False, timeout_sec=6.0)
+    pb_data = trakt_fetch_paginated("/sync/playback", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=6.0)
 
     movie_imdb = set()
     movie_tmdb = set()
@@ -2639,6 +2698,7 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             pending_nums.append(en)
 
     t_net = time.time()
+
     def _task(en):
         return _episode_has_streams_with_cache(cfg, base_id, season_num, en, cache_store, now_ts, timeout_sec=2.0)
 
