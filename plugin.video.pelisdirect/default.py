@@ -26,8 +26,11 @@ HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].lstrip("-").isdig
 TIMEOUT = 15
 MANIFEST_CACHE_TTL = 3600
 ARTWORK_CACHE_TTL = 86400 * 7
+STREAM_FOUND_TTL = 86400 * 15
+STREAM_EMPTY_TTL = 1800
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
+TRAKT_AUTO_CHECK_SECONDS = 1800
 DEFAULT_TRAKT_CLIENT_ID = "GpkelFtGwC1LNyBZuQY6egILzJQg4h3uTdOKuubNOn4"
 
 TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
@@ -36,7 +39,9 @@ DATA_DIR = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}/")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 MANIFEST_CACHE_PATH = os.path.join(DATA_DIR, "manifest_cache.json")
 ARTWORK_CACHE_PATH = os.path.join(DATA_DIR, "artwork_cache.json")
+STREAMS_CACHE_PATH = os.path.join(DATA_DIR, "streams_cache.json")
 TRAKT_AUTH_PATH = os.path.join(DATA_DIR, "trakt_auth.json")
+TRAKT_DB_PATH = os.path.join(DATA_DIR, "trakt_db.json")
 KODI_LOG_PATH = os.path.join(xbmcvfs.translatePath("special://logpath/"), "kodi.log")
 
 DEFAULT_CONFIG = {
@@ -60,10 +65,10 @@ REBORN_ROOT_IDS = {
 }
 
 _ARTWORK_CACHE_MEM = None
-_TRAKT_WATCHED_MEM = None
-_TRAKT_PLAYBACK_MEM = None
-_TRAKT_SHOW_PROG_MEM = {}
-_EP_STREAM_MEM = {}
+_STREAMS_CACHE_MEM = None
+_STREAMS_CACHE_LOCK = threading.Lock()
+_TRAKT_DB_MEM = None
+_TRAKT_SHOW_PROG_LOCK = threading.Lock()
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -358,7 +363,7 @@ def get_trakt_access_token(cfg, notify_missing=False):
     return token
 
 
-def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True):
+def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=6.0):
     client_id = get_effective_trakt_client_id(cfg)
     if not client_id:
         return None
@@ -381,7 +386,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
             headers=headers,
             params=params,
             json=payload,
-            timeout=10,
+            timeout=timeout_sec,
         )
         resp.raise_for_status()
         if resp.text:
@@ -390,6 +395,22 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
     except Exception as exc:
         log(f"Error en petición Trakt {method} {path}: {exc}", xbmc.LOGERROR)
         return None
+
+
+def _empty_trakt_db():
+    return {
+        "last_check_ts": 0.0,
+        "activities": {},
+        "movies_count": 0,
+        "shows_count": 0,
+        "movie_imdb": [],
+        "movie_tmdb": [],
+        "show_watched": {},
+        "season_watched": {},
+        "episodes": [],
+        "shows_progress": {},
+        "playback": {},
+    }
 
 
 def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
@@ -418,39 +439,49 @@ def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
     return keys
 
 
-def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
-    """Consulta /shows/{id}/progress/watched para una serie concreta y cachea en memoria."""
-    keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
-    for k in keys:
-        if k in _TRAKT_SHOW_PROG_MEM:
-            return _TRAKT_SHOW_PROG_MEM[k]
+def _load_trakt_db_disk():
+    global _TRAKT_DB_MEM
+    with _TRAKT_SHOW_PROG_LOCK:
+        if isinstance(_TRAKT_DB_MEM, dict):
+            return _TRAKT_DB_MEM
+        if os.path.exists(TRAKT_DB_PATH):
+            try:
+                with open(TRAKT_DB_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    base = _empty_trakt_db()
+                    base.update(data)
+                    _TRAKT_DB_MEM = base
+                    return _TRAKT_DB_MEM
+            except Exception as exc:
+                log(f"Error leyendo trakt_db.json: {exc}", xbmc.LOGWARNING)
+        _TRAKT_DB_MEM = _empty_trakt_db()
+        return _TRAKT_DB_MEM
 
-    clean_mid = clean_val(media_id)
-    clean_imdb = clean_val(imdb_id)
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    clean_trakt = ""
-    if clean_mid.startswith("tt"):
-        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
-    elif clean_mid.startswith("tmdb:"):
-        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
-    elif clean_mid.startswith("trakt:"):
-        clean_trakt = re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
 
-    lookup_id = clean_imdb or (f"tmdb:{clean_tmdb}" if clean_tmdb else "") or clean_trakt
-    empty_res = {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": set()}
-    if not lookup_id:
-        for k in keys:
-            _TRAKT_SHOW_PROG_MEM[k] = empty_res
-        return empty_res
+def _save_trakt_db_disk(db_obj):
+    global _TRAKT_DB_MEM
+    with _TRAKT_SHOW_PROG_LOCK:
+        clean = _empty_trakt_db()
+        if isinstance(db_obj, dict):
+            clean.update(db_obj)
+        _TRAKT_DB_MEM = clean
+        _atomic_write_json(TRAKT_DB_PATH, clean)
 
-    prog = trakt_request("GET", f"/shows/{lookup_id}/progress/watched", cfg, auth_required=True, notify_missing=False)
+
+def _fetch_single_show_progress_remote(cfg, lookup_id):
+    prog = trakt_request(
+        "GET",
+        f"/shows/{lookup_id}/progress/watched",
+        cfg,
+        auth_required=True,
+        notify_missing=False,
+        timeout_sec=4.0,
+    )
     if not isinstance(prog, dict):
-        for k in keys:
-            _TRAKT_SHOW_PROG_MEM[k] = empty_res
-        return empty_res
-
+        return None
     seasons_watched = {}
-    ep_set = set()
+    ep_list = []
     total_comp = 0
     for s in (prog.get("seasons") if isinstance(prog.get("seasons"), list) else []):
         if not isinstance(s, dict):
@@ -465,44 +496,41 @@ def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", ti
                 if en > 0:
                     s_comp += 1
                     total_comp += 1
-                    ep_set.add(f"{sn}:{en}")
+                    ep_list.append(f"{sn}:{en}")
         if s_comp > 0:
-            seasons_watched[sn] = s_comp
-
-    res_obj = {
+            seasons_watched[str(sn)] = s_comp
+    return {
         "completed": max(parse_int_safe(prog.get("completed"), default=0), total_comp),
         "aired": parse_int_safe(prog.get("aired"), default=0),
         "seasons_watched": seasons_watched,
-        "episodes": ep_set,
+        "episodes": ep_list,
     }
-    for k in keys:
-        _TRAKT_SHOW_PROG_MEM[k] = res_obj
-    return res_obj
 
 
-def get_trakt_watched_sets(cfg):
-    global _TRAKT_WATCHED_MEM
-    if isinstance(_TRAKT_WATCHED_MEM, dict):
-        return _TRAKT_WATCHED_MEM
+def sync_trakt_database(cfg, show_progress=False, notify_result=False):
+    if not get_trakt_access_token(cfg, notify_missing=notify_result):
+        return False, 0, 0
 
-    empty_sets = {
-        "movie_imdb": set(),
-        "movie_tmdb": set(),
-        "show_watched": {},
-        "season_watched": {},
-        "episodes": set(),
-    }
-    if not get_trakt_access_token(cfg, notify_missing=False):
-        _TRAKT_WATCHED_MEM = empty_sets
-        return _TRAKT_WATCHED_MEM
+    progress = None
+    if show_progress:
+        try:
+            progress = xbmcgui.DialogProgress()
+            progress.create("Trakt", "Sincronizando películas y series...")
+            progress.update(10, "Consultando actividad y películas vistas...")
+        except Exception:
+            progress = None
+
+    acts = trakt_request("GET", "/sync/last_activities", cfg, auth_required=True, notify_missing=False, timeout_sec=6.0)
+    movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False, timeout_sec=8.0)
+    if progress is not None:
+        progress.update(35, "Consultando series y episodios vistos...")
+    shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False, timeout_sec=8.0)
+    if progress is not None:
+        progress.update(55, "Consultando progresos de reproducción...")
+    pb_data = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False, timeout_sec=6.0)
 
     movie_imdb = set()
     movie_tmdb = set()
-    show_watched = {}
-    season_watched = {}
-    episodes_set = set()
-
-    movies_data = trakt_request("GET", "/sync/watched/movies", cfg, auth_required=True, notify_missing=False)
     if isinstance(movies_data, list):
         for entry in movies_data:
             if not isinstance(entry, dict):
@@ -516,7 +544,11 @@ def get_trakt_watched_sets(cfg):
             if tmdb:
                 movie_tmdb.add(tmdb)
 
-    shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False)
+    show_watched = {}
+    season_watched = {}
+    episodes_set = set()
+    show_lookup_targets = []
+
     if isinstance(shows_data, list):
         for entry in shows_data:
             if not isinstance(entry, dict):
@@ -535,7 +567,6 @@ def get_trakt_watched_sets(cfg):
                 title=sh_title,
             )
             seasons = entry.get("seasons") if isinstance(entry.get("seasons"), list) else []
-
             total_watched_regular = 0
             for s in seasons:
                 if not isinstance(s, dict):
@@ -550,28 +581,193 @@ def get_trakt_watched_sets(cfg):
                         total_watched_regular += 1
                         for bk in base_keys:
                             episodes_set.add(f"{bk}:{s_num}:{e_num}")
-
                 if s_num > 0 and ep_count_in_season > 0:
                     for bk in base_keys:
                         season_watched[f"{bk}:{s_num}"] = max(
                             season_watched.get(f"{bk}:{s_num}", 0),
                             ep_count_in_season,
                         )
-
             for bk in base_keys:
                 show_watched[bk] = max(show_watched.get(bk, 0), total_watched_regular)
 
-    n_shows = len(shows_data) if isinstance(shows_data, list) else 0
-    log(f"Trakt watched cargado: {len(movie_imdb) + len(movie_tmdb)} pelis, {n_shows} series, {len(episodes_set)} claves episodio")
+            lookup_id = imdb or (f"tmdb:{tmdb}" if tmdb else "") or trakt_id
+            if lookup_id and base_keys:
+                show_lookup_targets.append((lookup_id, base_keys))
 
-    _TRAKT_WATCHED_MEM = {
-        "movie_imdb": movie_imdb,
-        "movie_tmdb": movie_tmdb,
+    shows_progress = {}
+    if show_lookup_targets:
+        total_t = len(show_lookup_targets)
+        done_t = 0
+        with ThreadPoolExecutor(max_workers=min(6, total_t)) as pool:
+            fut_map = {
+                pool.submit(_fetch_single_show_progress_remote, cfg, lid): bks
+                for lid, bks in show_lookup_targets
+            }
+            for fut in as_completed(fut_map):
+                done_t += 1
+                if progress is not None:
+                    pct = 55 + int((done_t / max(total_t, 1)) * 40)
+                    progress.update(min(96, pct), f"Sincronizando episodios ({done_t}/{total_t})...")
+                bks = fut_map[fut]
+                try:
+                    p_res = fut.result()
+                    if isinstance(p_res, dict):
+                        for bk in bks:
+                            shows_progress[bk] = p_res
+                        comp_val = int(p_res.get("completed") or 0)
+                        if comp_val > 0:
+                            for bk in bks:
+                                show_watched[bk] = max(show_watched.get(bk, 0), comp_val)
+                        for sn_s, cnt_v in (p_res.get("seasons_watched") or {}).items():
+                            for bk in bks:
+                                season_watched[f"{bk}:{sn_s}"] = max(
+                                    season_watched.get(f"{bk}:{sn_s}", 0),
+                                    int(cnt_v or 0),
+                                )
+                        for ep_k in (p_res.get("episodes") or []):
+                            for bk in bks:
+                                episodes_set.add(f"{bk}:{ep_k}")
+                except Exception:
+                    pass
+
+    pb_map = {}
+    if isinstance(pb_data, list):
+        for entry in pb_data:
+            if not isinstance(entry, dict):
+                continue
+            pct = float(entry.get("progress") or 0.0)
+            pb_id = entry.get("id")
+            if pct <= 0.0 or pct >= 99.0:
+                continue
+            itype = str(entry.get("type") or "movie").strip().lower()
+            if itype == "episode":
+                show = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+                ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
+                ids = show.get("ids") if isinstance(show.get("ids"), dict) else {}
+                s_num = int(ep.get("season") or 0)
+                e_num = int(ep.get("number") or 0)
+                if s_num > 0 and e_num > 0:
+                    imdb = str(ids.get("imdb") or "").strip()
+                    tmdb = str(ids.get("tmdb") or "").strip()
+                    rec = {"progress": pct, "playback_id": pb_id}
+                    if imdb:
+                        pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
+                    if tmdb:
+                        pb_map[f"tmdb:{tmdb}:{s_num}:{e_num}"] = rec
+            else:
+                movie = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
+                ids = movie.get("ids") if isinstance(movie.get("ids"), dict) else {}
+                imdb = str(ids.get("imdb") or "").strip()
+                tmdb = str(ids.get("tmdb") or "").strip()
+                rec = {"progress": pct, "playback_id": pb_id}
+                if imdb:
+                    pb_map[imdb] = rec
+                if tmdb:
+                    pb_map[f"tmdb:{tmdb}"] = rec
+
+    movies_cnt = len(movies_data) if isinstance(movies_data, list) else 0
+    shows_cnt = len(shows_data) if isinstance(shows_data, list) else 0
+
+    db_obj = {
+        "last_check_ts": time.time(),
+        "activities": acts if isinstance(acts, dict) else {},
+        "movies_count": movies_cnt,
+        "shows_count": shows_cnt,
+        "movie_imdb": sorted(movie_imdb),
+        "movie_tmdb": sorted(movie_tmdb),
         "show_watched": show_watched,
         "season_watched": season_watched,
-        "episodes": episodes_set,
+        "episodes": sorted(episodes_set),
+        "shows_progress": shows_progress,
+        "playback": pb_map,
     }
-    return _TRAKT_WATCHED_MEM
+    _save_trakt_db_disk(db_obj)
+
+    if progress is not None:
+        try:
+            progress.update(100, "Sincronización completada.")
+            progress.close()
+        except Exception:
+            pass
+
+    if notify_result:
+        notify(
+            "Trakt sincronizado",
+            f"{movies_cnt} películas y {shows_cnt} series sincronizadas",
+            xbmcgui.NOTIFICATION_INFO,
+        )
+    return True, movies_cnt, shows_cnt
+
+
+def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_full=False):
+    if not get_trakt_access_token(cfg, notify_missing=notify_result):
+        return False
+
+    db = _load_trakt_db_disk()
+    now = time.time()
+    has_data = bool(db.get("movie_imdb") or db.get("movie_tmdb") or db.get("show_watched") or db.get("last_check_ts", 0) > 0)
+
+    if force_full or not has_data:
+        ok, _, _ = sync_trakt_database(cfg, show_progress=show_progress, notify_result=notify_result)
+        return ok
+
+    if (now - float(db.get("last_check_ts") or 0.0)) < TRAKT_AUTO_CHECK_SECONDS:
+        if notify_result:
+            notify(
+                "Trakt sincronizado",
+                f"{int(db.get('movies_count') or 0)} películas y {int(db.get('shows_count') or 0)} series",
+                xbmcgui.NOTIFICATION_INFO,
+            )
+        return True
+
+    acts = trakt_request("GET", "/sync/last_activities", cfg, auth_required=True, notify_missing=False, timeout_sec=5.0)
+    db["last_check_ts"] = now
+    if isinstance(acts, dict) and acts != (db.get("activities") or {}):
+        ok, _, _ = sync_trakt_database(cfg, show_progress=show_progress, notify_result=notify_result)
+        return ok
+
+    _save_trakt_db_disk(db)
+    if notify_result:
+        notify(
+            "Trakt sincronizado",
+            f"{int(db.get('movies_count') or 0)} películas y {int(db.get('shows_count') or 0)} series",
+            xbmcgui.NOTIFICATION_INFO,
+        )
+    return True
+
+
+def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
+    ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_full=False)
+    db = _load_trakt_db_disk()
+    keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
+    sp = db.get("shows_progress") if isinstance(db.get("shows_progress"), dict) else {}
+    for k in keys:
+        if isinstance(sp.get(k), dict):
+            rec = sp[k]
+            sw = {}
+            for sk, sv in (rec.get("seasons_watched") or {}).items():
+                sn_i = parse_int_safe(sk, default=0)
+                if sn_i > 0:
+                    sw[sn_i] = int(sv or 0)
+            return {
+                "completed": int(rec.get("completed") or 0),
+                "aired": int(rec.get("aired") or 0),
+                "seasons_watched": sw,
+                "episodes": set(rec.get("episodes") or []),
+            }
+    return {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": set()}
+
+
+def get_trakt_watched_sets(cfg):
+    ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_full=False)
+    db = _load_trakt_db_disk()
+    return {
+        "movie_imdb": set(db.get("movie_imdb") or []),
+        "movie_tmdb": set(db.get("movie_tmdb") or []),
+        "show_watched": db.get("show_watched") if isinstance(db.get("show_watched"), dict) else {},
+        "season_watched": db.get("season_watched") if isinstance(db.get("season_watched"), dict) else {},
+        "episodes": set(db.get("episodes") or []),
+    }
 
 
 def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
@@ -668,52 +864,9 @@ def is_item_watched_in_trakt(
 
 
 def get_trakt_playback_map(cfg):
-    global _TRAKT_PLAYBACK_MEM
-    if isinstance(_TRAKT_PLAYBACK_MEM, dict):
-        return _TRAKT_PLAYBACK_MEM
-
-    pb_map = {}
-    if not get_trakt_access_token(cfg, notify_missing=False):
-        _TRAKT_PLAYBACK_MEM = pb_map
-        return _TRAKT_PLAYBACK_MEM
-
-    data = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False)
-    if isinstance(data, list):
-        for entry in data:
-            if not isinstance(entry, dict):
-                continue
-            pct = float(entry.get("progress") or 0.0)
-            pb_id = entry.get("id")
-            if pct <= 0.0 or pct >= 99.0:
-                continue
-            itype = str(entry.get("type") or "movie").strip().lower()
-            if itype == "episode":
-                show = entry.get("show") if isinstance(entry.get("show"), dict) else {}
-                ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
-                ids = show.get("ids") if isinstance(show.get("ids"), dict) else {}
-                s_num = int(ep.get("season") or 0)
-                e_num = int(ep.get("number") or 0)
-                if s_num > 0 and e_num > 0:
-                    imdb = str(ids.get("imdb") or "").strip()
-                    tmdb = str(ids.get("tmdb") or "").strip()
-                    rec = {"progress": pct, "playback_id": pb_id}
-                    if imdb:
-                        pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
-                    if tmdb:
-                        pb_map[f"tmdb:{tmdb}:{s_num}:{e_num}"] = rec
-            else:
-                movie = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
-                ids = movie.get("ids") if isinstance(movie.get("ids"), dict) else {}
-                imdb = str(ids.get("imdb") or "").strip()
-                tmdb = str(ids.get("tmdb") or "").strip()
-                rec = {"progress": pct, "playback_id": pb_id}
-                if imdb:
-                    pb_map[imdb] = rec
-                if tmdb:
-                    pb_map[f"tmdb:{tmdb}"] = rec
-
-    _TRAKT_PLAYBACK_MEM = pb_map
-    return _TRAKT_PLAYBACK_MEM
+    ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_full=False)
+    db = _load_trakt_db_disk()
+    return db.get("playback") if isinstance(db.get("playback"), dict) else {}
 
 
 def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, duration_sec=0):
@@ -758,7 +911,6 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
 
 
 def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
-    global _TRAKT_PLAYBACK_MEM
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
     ids = info["ids"]
     if not ids:
@@ -781,14 +933,30 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
 
     res = trakt_request("POST", "/sync/playback", cfg, payload=body, auth_required=True, notify_missing=False)
     if res is not None:
-        _TRAKT_PLAYBACK_MEM = None
+        db = _load_trakt_db_disk()
+        pb = dict(db.get("playback") or {})
+        rec = {"progress": clamped, "playback_id": None}
+        if info["is_series"]:
+            if ids.get("imdb"):
+                pb[f"{ids['imdb']}:{info['season']}:{info['episode']}"] = rec
+            if ids.get("tmdb"):
+                pb[f"tmdb:{ids['tmdb']}:{info['season']}:{info['episode']}"] = rec
+        else:
+            if ids.get("imdb"):
+                pb[ids["imdb"]] = rec
+            if ids.get("tmdb"):
+                pb[f"tmdb:{ids['tmdb']}"] = rec
+        db["playback"] = pb
+        db["last_check_ts"] = time.time()
+        _save_trakt_db_disk(db)
         return True
     return False
 
 
 def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
-    global _TRAKT_PLAYBACK_MEM
-    _TRAKT_PLAYBACK_MEM = None
+    db = _load_trakt_db_disk()
+    db["last_check_ts"] = time.time()
+    _save_trakt_db_disk(db)
 
 
 def authorize_trakt_dialog(cfg):
@@ -869,7 +1037,7 @@ def authorize_trakt_dialog(cfg):
         pass
 
     if authorized:
-        notify(ADDON_NAME, "Cuenta de Trakt vinculada correctamente", xbmcgui.NOTIFICATION_INFO)
+        sync_trakt_database(cfg, show_progress=True, notify_result=True)
     else:
         notify(ADDON_NAME, "Autorización de Trakt cancelada o caducada", xbmcgui.NOTIFICATION_WARNING)
 
@@ -962,8 +1130,80 @@ def build_trakt_sync_payload(media_id="", media_type="movie", title="", season="
     return {"movies": [movie_obj]}
 
 
+def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie", title="", season="", episode=""):
+    info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
+    ids = info["ids"]
+    if not ids:
+        return
+    db = _load_trakt_db_disk()
+    imdb = str(ids.get("imdb") or "").strip()
+    tmdb = str(ids.get("tmdb") or "").strip()
+
+    if not info["is_series"]:
+        m_imdb = set(db.get("movie_imdb") or [])
+        m_tmdb = set(db.get("movie_tmdb") or [])
+        if mark_watched:
+            if imdb:
+                m_imdb.add(imdb)
+            if tmdb:
+                m_tmdb.add(tmdb)
+        else:
+            if imdb:
+                m_imdb.discard(imdb)
+            if tmdb:
+                m_tmdb.discard(tmdb)
+        db["movie_imdb"] = sorted(m_imdb)
+        db["movie_tmdb"] = sorted(m_tmdb)
+        db["movies_count"] = max(len(m_imdb), len(m_tmdb))
+    else:
+        keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb, tmdb_id=tmdb, title=title)
+        s_num = int(info["season"] or 0)
+        e_num = int(info["episode"] or 0)
+        eps_set = set(db.get("episodes") or [])
+        sw = dict(db.get("show_watched") or {})
+        sew = dict(db.get("season_watched") or {})
+        sp = dict(db.get("shows_progress") or {})
+
+        if s_num > 0 and e_num > 0:
+            for k in keys:
+                ek = f"{k}:{s_num}:{e_num}"
+                if mark_watched:
+                    eps_set.add(ek)
+                else:
+                    eps_set.discard(ek)
+                rec = dict(sp.get(k) or {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": []})
+                p_eps = set(rec.get("episodes") or [])
+                if mark_watched:
+                    p_eps.add(f"{s_num}:{e_num}")
+                else:
+                    p_eps.discard(f"{s_num}:{e_num}")
+                rec["episodes"] = sorted(p_eps)
+                rec["completed"] = len(p_eps)
+                sp[k] = rec
+        elif s_num > 0:
+            for k in keys:
+                if mark_watched:
+                    sew[f"{k}:{s_num}"] = max(int(sew.get(f"{k}:{s_num}") or 0), 1)
+                    sw[k] = max(int(sw.get(k) or 0), 1)
+                else:
+                    sew.pop(f"{k}:{s_num}", None)
+        else:
+            for k in keys:
+                if mark_watched:
+                    sw[k] = max(int(sw.get(k) or 0), 1)
+                else:
+                    sw.pop(k, None)
+
+        db["episodes"] = sorted(eps_set)
+        db["show_watched"] = sw
+        db["season_watched"] = sew
+        db["shows_progress"] = sp
+
+    db["last_check_ts"] = time.time()
+    _save_trakt_db_disk(db)
+
+
 def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="movie", title="", season="", episode="", silent=False):
-    global _TRAKT_WATCHED_MEM, _TRAKT_PLAYBACK_MEM, _TRAKT_SHOW_PROG_MEM
     payload = build_trakt_sync_payload(
         media_id=media_id,
         media_type=media_type,
@@ -979,9 +1219,14 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     endpoint = "/sync/history" if mark_watched else "/sync/history/remove"
     res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
     if res is not None:
-        _TRAKT_WATCHED_MEM = None
-        _TRAKT_PLAYBACK_MEM = None
-        _TRAKT_SHOW_PROG_MEM = {}
+        _update_local_db_after_watched(
+            mark_watched=mark_watched,
+            media_id=media_id,
+            media_type=media_type,
+            title=title,
+            season=season,
+            episode=episode,
+        )
         if not silent:
             s_num = parse_int_safe(season, default=0)
             e_num = parse_int_safe(episode, default=0)
@@ -999,6 +1244,8 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     if not silent:
         notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
     return False
+
+
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
         xbmc.sleep(2500)
@@ -1072,6 +1319,32 @@ def clear_manifest_cache():
             os.remove(MANIFEST_CACHE_PATH)
     except Exception:
         pass
+
+
+def load_streams_cache():
+    global _STREAMS_CACHE_MEM
+    with _STREAMS_CACHE_LOCK:
+        if isinstance(_STREAMS_CACHE_MEM, dict):
+            return _STREAMS_CACHE_MEM
+        if os.path.exists(STREAMS_CACHE_PATH):
+            try:
+                with open(STREAMS_CACHE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _STREAMS_CACHE_MEM = data
+                    return _STREAMS_CACHE_MEM
+            except Exception as exc:
+                log(f"Error leyendo streams_cache.json: {exc}", xbmc.LOGWARNING)
+        _STREAMS_CACHE_MEM = {}
+        return _STREAMS_CACHE_MEM
+
+
+def save_streams_cache(cache_dict):
+    global _STREAMS_CACHE_MEM
+    with _STREAMS_CACHE_LOCK:
+        clean = cache_dict if isinstance(cache_dict, dict) else {}
+        _STREAMS_CACHE_MEM = clean
+        _atomic_write_json(STREAMS_CACHE_PATH, clean)
 
 
 def load_artwork_cache():
@@ -1966,6 +2239,12 @@ def list_settings_menu(cfg):
         li_ta.setArt({"icon": main_logo, "thumb": main_logo})
     xbmcplugin.addDirectoryItem(HANDLE, trakt_auth_url, li_ta, isFolder=False)
 
+    trakt_sync_url = build_plugin_url({"action": "trakt_sync"})
+    li_ts = xbmcgui.ListItem(label="Sincronizar Trakt ahora")
+    if main_logo:
+        li_ts.setArt({"icon": main_logo, "thumb": main_logo})
+    xbmcplugin.addDirectoryItem(HANDLE, trakt_sync_url, li_ts, isFolder=False)
+
     refresh_url = build_plugin_url({"action": "root", "refresh": "1"})
     li_refresh = xbmcgui.ListItem(label="Actualizar catálogos (PeLiS y Reborn)")
     if main_logo:
@@ -2237,16 +2516,20 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
     return out
 
 
-def _episode_has_streams_fast(cfg, base_id, season_num, ep_num, timeout_sec=3.0):
+def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_store, now_ts, timeout_sec=2.0):
     clean_base = clean_val(base_id)
     if not clean_base or season_num <= 0 or ep_num <= 0:
-        return False
+        return False, False
 
     cache_k = f"{clean_base}:{season_num}:{ep_num}"
-    now = time.time()
-    cached = _EP_STREAM_MEM.get(cache_k)
-    if isinstance(cached, tuple) and (now - cached[0]) < 1800:
-        return bool(cached[1])
+    with _STREAMS_CACHE_LOCK:
+        entry = cache_store.get(cache_k)
+    if isinstance(entry, dict):
+        has_flag = bool(entry.get("has"))
+        ts_val = float(entry.get("ts") or 0.0)
+        ttl = STREAM_FOUND_TTL if has_flag else STREAM_EMPTY_TTL
+        if (now_ts - ts_val) < ttl:
+            return has_flag, False
 
     ep_id = f"{clean_base}:{season_num}:{ep_num}"
     endpoints = []
@@ -2268,38 +2551,69 @@ def _episode_has_streams_fast(cfg, base_id, season_num, ep_num, timeout_sec=3.0)
         except Exception:
             pass
 
-    _EP_STREAM_MEM[cache_k] = (now, has_any)
-    return has_any
+    with _STREAMS_CACHE_LOCK:
+        cache_store[cache_k] = {"has": has_any, "ts": now_ts}
+    return has_any, True
 
 
-def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, max_workers=2):
+def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, watched_ep_nums=None, max_workers=4):
     if not episodes or not cfg.get("filter_empty_episodes"):
         return episodes
     if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
         return episodes
 
-    ep_nums = [parse_int_safe(ep.get("episode"), default=0) for ep in episodes]
+    watched_nums = watched_ep_nums if isinstance(watched_ep_nums, set) else set()
+    cache_store = load_streams_cache()
+    now_ts = time.time()
+    dirty = False
+
+    pending_nums = []
     results_by_num = {}
 
-    def _task(en):
+    for ep in episodes:
+        en = parse_int_safe(ep.get("episode"), default=0)
         if en <= 0:
-            return en, True
-        xbmc.sleep(120)
-        return en, _episode_has_streams_fast(cfg, base_id, season_num, en, timeout_sec=3.0)
+            results_by_num[en] = True
+            continue
+        if en in watched_nums:
+            results_by_num[en] = True
+            continue
+        cache_k = f"{clean_val(base_id)}:{season_num}:{en}"
+        entry = cache_store.get(cache_k)
+        if isinstance(entry, dict):
+            has_flag = bool(entry.get("has"))
+            ts_val = float(entry.get("ts") or 0.0)
+            ttl = STREAM_FOUND_TTL if has_flag else STREAM_EMPTY_TTL
+            if (now_ts - ts_val) < ttl:
+                results_by_num[en] = has_flag
+                continue
+        if en not in pending_nums:
+            pending_nums.append(en)
 
-    unique_nums = [n for n in dict.fromkeys(ep_nums) if n > 0]
-    if not unique_nums:
-        return episodes
+    def _task(en):
+        xbmc.sleep(25)
+        return _episode_has_streams_with_cache(cfg, base_id, season_num, en, cache_store, now_ts, timeout_sec=2.0)
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_nums))) as pool:
-        for en, ok in pool.map(_task, unique_nums):
-            results_by_num[en] = ok
+    if pending_nums:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(pending_nums))) as pool:
+            fut_map = {pool.submit(_task, en): en for en in pending_nums}
+            for fut in as_completed(fut_map):
+                en = fut_map[fut]
+                try:
+                    ok, chg = fut.result()
+                    if chg:
+                        dirty = True
+                    results_by_num[en] = ok
+                except Exception:
+                    results_by_num[en] = False
 
-    filtered = [
+    if dirty:
+        save_streams_cache(cache_store)
+
+    return [
         ep for ep in episodes
         if results_by_num.get(parse_int_safe(ep.get("episode"), default=0), False)
     ]
-    return filtered if filtered else episodes
 
 
 def list_trakt_progress(cfg):
@@ -3135,6 +3449,14 @@ def list_series_seasons(cfg, params):
             close_handle(succeeded=False)
             return
 
+        _get_trakt_show_progress_detail(
+            cfg,
+            media_id=pelis_base_id or series_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            title=orig_show_title,
+        )
+
         for s_num in seasons_found:
             s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
             air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()
@@ -3254,17 +3576,59 @@ def list_season_episodes(cfg, params):
         ]
         episodes.sort(key=lambda v: parse_int_safe(v.get("episode"), default=0))
 
+        _get_trakt_show_progress_detail(
+            cfg,
+            media_id=resolved_base_id or series_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            title=orig_show_title,
+        )
+
+        watched_ep_nums = set()
+        watched_by_ep_num = {}
+        for ep in episodes:
+            ep_num = parse_int_safe(ep.get("episode"), default=0)
+            if ep_num <= 0:
+                continue
+            w_flag = (
+                is_item_watched_in_trakt(
+                    cfg,
+                    media_id=resolved_base_id or series_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    title=orig_show_title,
+                    is_series=True,
+                    season=target_season,
+                    episode=ep_num,
+                )
+                or is_item_watched_in_trakt(
+                    cfg,
+                    media_id=resolved_base_id or series_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    title=series_title_es,
+                    is_series=True,
+                    season=target_season,
+                    episode=ep_num,
+                )
+            )
+            watched_by_ep_num[ep_num] = bool(w_flag)
+            if w_flag:
+                watched_ep_nums.add(ep_num)
+
         episodes = filter_episodes_with_streams_parallel(
             cfg,
             base_id=resolved_base_id or series_id,
             episodes=episodes,
             season_num=target_season,
-            max_workers=2,
+            watched_ep_nums=watched_ep_nums,
+            max_workers=4,
         )
 
         if not episodes:
             notify(ADDON_NAME, "No hay episodios con enlaces en esta temporada", xbmcgui.NOTIFICATION_INFO)
-            close_handle(succeeded=False)
+            xbmcplugin.setContent(HANDLE, "episodes")
+            close_handle(succeeded=True, cache_to_disc=False)
             return
 
         for ep in episodes:
@@ -3288,28 +3652,7 @@ def list_season_episodes(cfg, params):
             if ep_rating <= 0.0:
                 ep_rating = show_rating
 
-            ep_watched = (
-                is_item_watched_in_trakt(
-                    cfg,
-                    media_id=resolved_base_id or series_id,
-                    imdb_id=imdb_id,
-                    tmdb_id=tmdb_id,
-                    title=orig_show_title,
-                    is_series=True,
-                    season=target_season,
-                    episode=ep_num,
-                )
-                or is_item_watched_in_trakt(
-                    cfg,
-                    media_id=resolved_base_id or series_id,
-                    imdb_id=imdb_id,
-                    tmdb_id=tmdb_id,
-                    title=series_title_es,
-                    is_series=True,
-                    season=target_season,
-                    episode=ep_num,
-                )
-            )
+            ep_watched = bool(watched_by_ep_num.get(ep_num, False))
             ep_resume = None
             if not ep_watched:
                 ep_resume = get_trakt_resume_info(
@@ -3962,6 +4305,9 @@ def main():
         close_handle(succeeded=False)
     elif action == "trakt_auth":
         authorize_trakt_dialog(cfg)
+        close_handle(succeeded=False)
+    elif action == "trakt_sync":
+        sync_trakt_database(cfg, show_progress=True, notify_result=True)
         close_handle(succeeded=False)
     elif action == "section_menu":
         list_section_menu(cfg, params)
