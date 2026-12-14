@@ -79,6 +79,10 @@ def log(msg, level=xbmc.LOGINFO):
     xbmc.log(f"[{ADDON_ID}] {msg}", level)
 
 
+def diag(msg):
+    xbmc.log(f"[{ADDON_ID}] [DIAG] {msg}", xbmc.LOGINFO)
+
+
 def notify(title, message, icon=xbmcgui.NOTIFICATION_INFO):
     try:
         xbmcgui.Dialog().notification(title, message, icon)
@@ -383,6 +387,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
         headers["Authorization"] = f"Bearer {token}"
 
     url = f"{TRAKT_API_URL}{path}"
+    t0 = time.time()
     try:
         resp = requests.request(
             method=method.upper(),
@@ -392,12 +397,17 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
             json=payload,
             timeout=timeout_sec,
         )
+        dt_ms = int((time.time() - t0) * 1000)
         resp.raise_for_status()
-        if resp.text:
-            return resp.json()
-        return {}
+        parsed = resp.json() if resp.text else {}
+        if isinstance(parsed, list):
+            diag(f"Trakt {method} {path} -> {resp.status_code} lista de {len(parsed)} items en {dt_ms} ms")
+        elif isinstance(parsed, dict):
+            diag(f"Trakt {method} {path} -> {resp.status_code} dict({len(parsed)} claves) en {dt_ms} ms")
+        return parsed
     except Exception as exc:
-        log(f"Error en petición Trakt {method} {path}: {exc}", xbmc.LOGERROR)
+        dt_ms = int((time.time() - t0) * 1000)
+        log(f"Error en petición Trakt {method} {path} ({dt_ms} ms): {exc}", xbmc.LOGERROR)
         return None
 
 
@@ -512,6 +522,7 @@ def _fetch_single_show_progress_remote(cfg, lookup_id):
 
 
 def sync_trakt_database(cfg, show_progress=False, notify_result=False):
+    t_start = time.time()
     if not get_trakt_access_token(cfg, notify_missing=notify_result):
         return False, 0, 0
 
@@ -671,6 +682,11 @@ def sync_trakt_database(cfg, show_progress=False, notify_result=False):
 
     movies_cnt = len(movies_data) if isinstance(movies_data, list) else 0
     shows_cnt = len(shows_data) if isinstance(shows_data, list) else 0
+    total_ms = int((time.time() - t_start) * 1000)
+    diag(
+        f"sync_trakt_database completado en {total_ms} ms | movies_list={movies_cnt} (imdb={len(movie_imdb)}, tmdb={len(movie_tmdb)}) | "
+        f"shows_list={shows_cnt} | episodes_keys={len(episodes_set)} | playback={len(pb_map)}"
+    )
 
     db_obj = {
         "last_check_ts": time.time(),
@@ -2599,6 +2615,7 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
 
     pending_nums = []
     results_by_num = {}
+    cached_hits = 0
 
     for ep in episodes:
         en = parse_int_safe(ep.get("episode"), default=0)
@@ -2616,10 +2633,12 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             ttl = STREAM_FOUND_TTL if has_flag else STREAM_EMPTY_TTL
             if (now_ts - ts_val) < ttl:
                 results_by_num[en] = has_flag
+                cached_hits += 1
                 continue
         if en not in pending_nums:
             pending_nums.append(en)
 
+    t_net = time.time()
     def _task(en):
         return _episode_has_streams_with_cache(cfg, base_id, season_num, en, cache_store, now_ts, timeout_sec=2.0)
 
@@ -2638,6 +2657,12 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
 
     if dirty:
         save_streams_cache(cache_store)
+
+    net_ms = int((time.time() - t_net) * 1000)
+    diag(
+        f"filter_episodes S{season_num}: total={len(episodes)} vistos_saltados={len(watched_nums)} "
+        f"cache_hits={cached_hits} red_consultados={len(pending_nums)} en {net_ms} ms"
+    )
 
     return [
         ep for ep in episodes
@@ -3311,12 +3336,14 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     if not clean_sid:
         return {}
 
+    t0 = time.time()
     cache_key = f"{source}:{meta_type}:{clean_sid}"
     now_ts = time.time()
     meta_cache = load_series_meta_cache()
     cached_entry = meta_cache.get(cache_key)
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("meta"), dict):
         if (now_ts - float(cached_entry.get("ts") or 0.0)) < SERIES_META_CACHE_TTL:
+            diag(f"fetch_series_meta CACHE HIT ({cache_key}) en {int((time.time()-t0)*1000)} ms")
             return cached_entry["meta"]
 
     bridged_id = bridge_foreign_id_to_pelis(cfg, clean_sid, meta_type="series", title=series_title)
@@ -3405,6 +3432,7 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
         meta_cache[cache_key] = {"ts": now_ts, "meta": final_meta}
         save_series_meta_cache(meta_cache)
 
+    diag(f"fetch_series_meta RED ({cache_key}) en {int((time.time()-t0)*1000)} ms")
     return final_meta
 
 
@@ -3412,6 +3440,7 @@ def list_series_seasons(cfg, params):
     if HANDLE < 0:
         return
 
+    t_start = time.time()
     try:
         source = str(params.get("source") or "pelis").strip().lower()
         meta_type = str(params.get("meta_type") or "series").strip().lower()
@@ -3562,6 +3591,7 @@ def list_series_seasons(cfg, params):
 
         xbmcplugin.setContent(HANDLE, "seasons")
         close_handle(succeeded=True, cache_to_disc=False)
+        diag(f"list_series_seasons ({series_id}) total {int((time.time()-t_start)*1000)} ms ({len(seasons_found)} temps)")
     except Exception as exc:
         log(f"Error listando temporadas de serie: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al cargar las temporadas", xbmcgui.NOTIFICATION_ERROR)
@@ -3572,6 +3602,7 @@ def list_season_episodes(cfg, params):
     if HANDLE < 0:
         return
 
+    t_start = time.time()
     try:
         source = str(params.get("source") or "pelis").strip().lower()
         meta_type = str(params.get("meta_type") or "series").strip().lower()
@@ -3671,6 +3702,7 @@ def list_season_episodes(cfg, params):
             notify(ADDON_NAME, "No hay episodios con enlaces en esta temporada", xbmcgui.NOTIFICATION_INFO)
             xbmcplugin.setContent(HANDLE, "episodes")
             close_handle(succeeded=True, cache_to_disc=False)
+            diag(f"list_season_episodes ({series_id} S{target_season}) 0 episodios en {int((time.time()-t_start)*1000)} ms")
             return
 
         for ep in episodes:
@@ -3798,6 +3830,7 @@ def list_season_episodes(cfg, params):
 
         xbmcplugin.setContent(HANDLE, "episodes")
         close_handle(succeeded=True, cache_to_disc=False)
+        diag(f"list_season_episodes ({series_id} S{target_season}) total {int((time.time()-t_start)*1000)} ms ({len(episodes)} eps)")
     except Exception as exc:
         log(f"Error listando episodios de temporada: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error al cargar los episodios", xbmcgui.NOTIFICATION_ERROR)
