@@ -23,9 +23,10 @@ ADDON_ID = "plugin.video.pelisdirect"
 ADDON_NAME = "PelisDirect"
 ADDON_URL = sys.argv[0] if len(sys.argv) > 0 and sys.argv[0] else f"plugin://{ADDON_ID}/"
 HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].lstrip("-").isdigit() else -1
-TIMEOUT = 15
+TIMEOUT = 10
 MANIFEST_CACHE_TTL = 3600
 ARTWORK_CACHE_TTL = 86400 * 7
+SERIES_META_CACHE_TTL = 86400
 STREAM_FOUND_TTL = 86400 * 15
 STREAM_EMPTY_TTL = 1800
 TRAKT_API_URL = "https://api.trakt.tv"
@@ -39,6 +40,7 @@ DATA_DIR = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}/")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 MANIFEST_CACHE_PATH = os.path.join(DATA_DIR, "manifest_cache.json")
 ARTWORK_CACHE_PATH = os.path.join(DATA_DIR, "artwork_cache.json")
+SERIES_META_CACHE_PATH = os.path.join(DATA_DIR, "series_meta_cache.json")
 STREAMS_CACHE_PATH = os.path.join(DATA_DIR, "streams_cache.json")
 TRAKT_AUTH_PATH = os.path.join(DATA_DIR, "trakt_auth.json")
 TRAKT_DB_PATH = os.path.join(DATA_DIR, "trakt_db.json")
@@ -65,6 +67,8 @@ REBORN_ROOT_IDS = {
 }
 
 _ARTWORK_CACHE_MEM = None
+_SERIES_META_CACHE_MEM = None
+_SERIES_META_CACHE_LOCK = threading.Lock()
 _STREAMS_CACHE_MEM = None
 _STREAMS_CACHE_LOCK = threading.Lock()
 _TRAKT_DB_MEM = None
@@ -598,7 +602,7 @@ def sync_trakt_database(cfg, show_progress=False, notify_result=False):
     if show_lookup_targets:
         total_t = len(show_lookup_targets)
         done_t = 0
-        with ThreadPoolExecutor(max_workers=min(6, total_t)) as pool:
+        with ThreadPoolExecutor(max_workers=min(8, total_t)) as pool:
             fut_map = {
                 pool.submit(_fetch_single_show_progress_remote, cfg, lid): bks
                 for lid, bks in show_lookup_targets
@@ -1319,6 +1323,32 @@ def clear_manifest_cache():
             os.remove(MANIFEST_CACHE_PATH)
     except Exception:
         pass
+
+
+def load_series_meta_cache():
+    global _SERIES_META_CACHE_MEM
+    with _SERIES_META_CACHE_LOCK:
+        if isinstance(_SERIES_META_CACHE_MEM, dict):
+            return _SERIES_META_CACHE_MEM
+        if os.path.exists(SERIES_META_CACHE_PATH):
+            try:
+                with open(SERIES_META_CACHE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _SERIES_META_CACHE_MEM = data
+                    return _SERIES_META_CACHE_MEM
+            except Exception as exc:
+                log(f"Error leyendo series_meta_cache.json: {exc}", xbmc.LOGWARNING)
+        _SERIES_META_CACHE_MEM = {}
+        return _SERIES_META_CACHE_MEM
+
+
+def save_series_meta_cache(cache_dict):
+    global _SERIES_META_CACHE_MEM
+    with _SERIES_META_CACHE_LOCK:
+        clean = cache_dict if isinstance(cache_dict, dict) else {}
+        _SERIES_META_CACHE_MEM = clean
+        _atomic_write_json(SERIES_META_CACHE_PATH, clean)
 
 
 def load_streams_cache():
@@ -2556,7 +2586,7 @@ def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_stor
     return has_any, True
 
 
-def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, watched_ep_nums=None, max_workers=4):
+def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, watched_ep_nums=None, max_workers=5):
     if not episodes or not cfg.get("filter_empty_episodes"):
         return episodes
     if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
@@ -2591,7 +2621,6 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             pending_nums.append(en)
 
     def _task(en):
-        xbmc.sleep(25)
         return _episode_has_streams_with_cache(cfg, base_id, season_num, en, cache_store, now_ts, timeout_sec=2.0)
 
     if pending_nums:
@@ -3192,7 +3221,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
         r_show = requests.get(
             f"https://api.themoviedb.org/3/tv/{clean_t}",
             params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
-            timeout=6,
+            timeout=5,
         )
         if not r_show.ok:
             return []
@@ -3212,7 +3241,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
                 r_ep = requests.get(
                     f"https://api.themoviedb.org/3/tv/{clean_t}/season/{sn}",
                     params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"},
-                    timeout=6,
+                    timeout=5,
                 )
                 if r_ep.ok:
                     eps = r_ep.json().get("episodes") or []
@@ -3282,6 +3311,14 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     if not clean_sid:
         return {}
 
+    cache_key = f"{source}:{meta_type}:{clean_sid}"
+    now_ts = time.time()
+    meta_cache = load_series_meta_cache()
+    cached_entry = meta_cache.get(cache_key)
+    if isinstance(cached_entry, dict) and isinstance(cached_entry.get("meta"), dict):
+        if (now_ts - float(cached_entry.get("ts") or 0.0)) < SERIES_META_CACHE_TTL:
+            return cached_entry["meta"]
+
     bridged_id = bridge_foreign_id_to_pelis(cfg, clean_sid, meta_type="series", title=series_title)
     candidate_ids = [clean_sid]
     if bridged_id and bridged_id not in candidate_ids:
@@ -3322,7 +3359,7 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     for meta_url in urls_to_try:
         log(f"Consultando meta de serie: {meta_url}")
         try:
-            resp = requests.get(meta_url, timeout=TIMEOUT)
+            resp = requests.get(meta_url, timeout=6.0)
             resp.raise_for_status()
             data = resp.json()
             if isinstance(data, dict) and isinstance(data.get("meta"), dict):
@@ -3352,6 +3389,7 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     if not tmdb_num and imdb_id:
         tmdb_num = resolve_tmdb_id_from_imdb(imdb_id, is_series=True)
 
+    final_meta = base_meta
     if tmdb_num:
         tmdb_vids = _fetch_tmdb_tv_videos(tmdb_num)
         if tmdb_vids:
@@ -3361,9 +3399,13 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
                 merged["tmdb_id"] = tmdb_num
             if imdb_id and not merged.get("imdb_id"):
                 merged["imdb_id"] = imdb_id
-            return merged
+            final_meta = merged
 
-    return base_meta
+    if isinstance(final_meta, dict) and final_meta:
+        meta_cache[cache_key] = {"ts": now_ts, "meta": final_meta}
+        save_series_meta_cache(meta_cache)
+
+    return final_meta
 
 
 def list_series_seasons(cfg, params):
@@ -3622,7 +3664,7 @@ def list_season_episodes(cfg, params):
             episodes=episodes,
             season_num=target_season,
             watched_ep_nums=watched_ep_nums,
-            max_workers=4,
+            max_workers=5,
         )
 
         if not episodes:
