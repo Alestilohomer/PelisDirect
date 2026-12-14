@@ -169,7 +169,6 @@ def build_art_dict(poster="", background="", clearlogo="", thumb=""):
 
 
 def abort_resolved_play_silently(poster="", background="", clearlogo=""):
-    """Cierra la petición de reproducción e intenta limpiar diálogos de error rápidos."""
     if HANDLE >= 0:
         try:
             li = xbmcgui.ListItem(path="")
@@ -419,7 +418,6 @@ def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
 
 
 def get_trakt_watched_sets(cfg):
-    """Consulta en memoria los IDs y conteos de episodios vistos en Trakt."""
     global _TRAKT_WATCHED_MEM
     if isinstance(_TRAKT_WATCHED_MEM, dict):
         return _TRAKT_WATCHED_MEM
@@ -456,6 +454,7 @@ def get_trakt_watched_sets(cfg):
                 movie_tmdb.add(tmdb)
 
     shows_data = trakt_request("GET", "/sync/watched/shows", cfg, auth_required=True, notify_missing=False)
+    sample_debug = None
     if isinstance(shows_data, list):
         for entry in shows_data:
             if not isinstance(entry, dict):
@@ -474,6 +473,8 @@ def get_trakt_watched_sets(cfg):
                 title=sh_title,
             )
             seasons = entry.get("seasons") if isinstance(entry.get("seasons"), list) else []
+            if sample_debug is None and seasons:
+                sample_debug = {"title": sh_title, "keys": base_keys, "seasons_len": len(seasons), "s0": seasons[0]}
 
             total_watched_regular = 0
             for s in seasons:
@@ -500,7 +501,10 @@ def get_trakt_watched_sets(cfg):
             for bk in base_keys:
                 show_watched[bk] = max(show_watched.get(bk, 0), total_watched_regular)
 
-    log(f"Trakt watched cargado: {len(movie_imdb) + len(movie_tmdb)} pelis, {len(shows_data) if isinstance(shows_data, list) else 0} series, {len(episodes_set)} claves episodio")
+    n_shows = len(shows_data) if isinstance(shows_data, list) else 0
+    log(f"Trakt watched cargado: {len(movie_imdb) + len(movie_tmdb)} pelis, {n_shows} series, {len(episodes_set)} claves episodio")
+    if n_shows > 0 and len(episodes_set) == 0:
+        log(f"Trakt debug sample (0 eps): {sample_debug}", xbmc.LOGWARNING)
 
     _TRAKT_WATCHED_MEM = {
         "movie_imdb": movie_imdb,
@@ -599,7 +603,6 @@ def is_item_watched_in_trakt(
 
 
 def get_trakt_playback_map(cfg):
-    """Consulta en memoria los elementos en progreso en Trakt (/sync/playback)."""
     global _TRAKT_PLAYBACK_MEM
     if isinstance(_TRAKT_PLAYBACK_MEM, dict):
         return _TRAKT_PLAYBACK_MEM
@@ -930,6 +933,8 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
     if not silent:
         notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
     return False
+
+
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0):
     def _worker():
         xbmc.sleep(2500)
@@ -1140,7 +1145,6 @@ def _pick_best_clearlogo_path(logos):
 
 
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
-    """Obtiene y cachea desde TMDb en una sola petición: title_es, clearlogo, poster, background, rating, year, runtime_sec, genres y seasons_meta."""
     clean_id = re.sub(r"\D", "", str(tmdb_id or ""))
     resolved_from_imdb = False
     if not clean_id and imdb_id:
