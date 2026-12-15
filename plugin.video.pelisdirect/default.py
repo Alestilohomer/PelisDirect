@@ -1518,7 +1518,7 @@ def _find_next_episode_info(cfg, media_id="", series_title="", season=0, episode
 def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="series", poster="", background="", clearlogo=""):
     if not isinstance(next_info, dict):
         return
-    xbmc.sleep(600)
+    xbmc.sleep(800)
     progress = xbmcgui.DialogProgress()
     ep_lbl = str(next_info.get("display_label") or f"{next_info.get('season')}x{int(next_info.get('episode') or 0):02d}").strip()
     progress.create(
@@ -1635,9 +1635,8 @@ def monitor_playback_for_trakt(
                 episode=episode,
                 silent=True,
             )
-            if ok:
-                trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
 
+            next_info = None
             if media_type == "series" and parse_int_safe(season, default=0) > 0 and parse_int_safe(episode, default=0) > 0:
                 next_info = _find_next_episode_info(
                     cfg,
@@ -1648,16 +1647,19 @@ def monitor_playback_for_trakt(
                     source=source,
                     meta_type=meta_type,
                 )
-                if next_info:
-                    _prompt_next_episode_countdown(
-                        cfg,
-                        next_info=next_info,
-                        source=source,
-                        meta_type=meta_type,
-                        poster=poster,
-                        background=background,
-                        clearlogo=clearlogo,
-                    )
+
+            if next_info:
+                _prompt_next_episode_countdown(
+                    cfg,
+                    next_info=next_info,
+                    source=source,
+                    meta_type=meta_type,
+                    poster=poster,
+                    background=background,
+                    clearlogo=clearlogo,
+                )
+            elif ok:
+                trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
         elif last_progress >= 0.01:
             pct = last_progress * 100.0
             log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
@@ -4091,6 +4093,7 @@ def list_season_episodes(cfg, params):
             max_workers=5,
         )
         episodes = _dedupe_season_episodes(episodes)
+        episodes.sort(key=lambda v: parse_int_safe(v.get("episode"), default=0))
 
         if not episodes:
             notify(ADDON_NAME, "No hay episodios con enlaces en esta temporada", xbmcgui.NOTIFICATION_INFO)
@@ -4226,6 +4229,7 @@ def list_season_episodes(cfg, params):
             })
             xbmcplugin.addDirectoryItem(HANDLE, play_url, li, isFolder=False)
 
+        xbmcplugin.addSortMethod(HANDLE, xbmcplugin.SORT_METHOD_NONE)
         xbmcplugin.setContent(HANDLE, "episodes")
         close_handle(succeeded=True, cache_to_disc=False)
         diag(f"list_season_episodes ({series_id} S{target_season}) total {int((time.time()-t_start)*1000)} ms ({len(episodes)} eps)")
