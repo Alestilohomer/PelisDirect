@@ -911,6 +911,24 @@ def get_trakt_watched_sets(cfg):
     }
 
 
+def _count_episodes_from_sets_for_show(episodes_set, keys, season=0):
+    s_target = int(season or 0)
+    matched_eps = set()
+    for k in keys:
+        prefix = f"{k}:"
+        for ek in episodes_set:
+            if str(ek).startswith(prefix):
+                rest = str(ek)[len(prefix):]
+                parts = rest.split(":")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    sn = int(parts[0])
+                    en = int(parts[1])
+                    if sn > 0 and en > 0:
+                        if s_target <= 0 or sn == s_target:
+                            matched_eps.add((sn, en))
+    return len(matched_eps)
+
+
 def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
     watched = get_trakt_watched_sets(cfg)
     keys = _build_show_lookup_keys(media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
@@ -919,10 +937,13 @@ def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
         w = int(watched["show_watched"].get(k) or 0)
         if w > best_w:
             best_w = w
+    eps_cnt = _count_episodes_from_sets_for_show(watched["episodes"], keys, season=0)
+    if eps_cnt > best_w:
+        best_w = eps_cnt
     if best_w > 0:
         return best_w
     detail = _get_trakt_show_progress_detail(cfg, media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
-    return int(detail.get("completed") or 0)
+    return max(int(detail.get("completed") or 0), len(detail.get("episodes") or set()))
 
 
 def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", season=0):
@@ -936,10 +957,17 @@ def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="",
         cnt = int(watched["season_watched"].get(f"{k}:{s_num}") or 0)
         if cnt > best_cnt:
             best_cnt = cnt
+    eps_in_season = _count_episodes_from_sets_for_show(watched["episodes"], keys, season=s_num)
+    if eps_in_season > best_cnt:
+        best_cnt = eps_in_season
     if best_cnt > 0:
         return best_cnt
     detail = _get_trakt_show_progress_detail(cfg, media_id=media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=title)
-    return int((detail.get("seasons_watched") or {}).get(s_num) or 0)
+    s_from_detail = sum(
+        1 for ep_k in (detail.get("episodes") or set())
+        if str(ep_k).startswith(f"{s_num}:")
+    )
+    return max(int((detail.get("seasons_watched") or {}).get(s_num) or 0), s_from_detail)
 
 
 def is_item_watched_in_trakt(
@@ -1369,6 +1397,15 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
                 rec["episodes"] = sorted(p_eps)
                 rec["completed"] = len(p_eps)
                 sp[k] = rec
+            for k in keys:
+                s_cnt = _count_episodes_from_sets_for_show(eps_set, [k], season=s_num)
+                if s_cnt > 0:
+                    sew[f"{k}:{s_num}"] = s_cnt
+                else:
+                    sew.pop(f"{k}:{s_num}", None)
+                tot_show_eps = _count_episodes_from_sets_for_show(eps_set, [k], season=0)
+                if tot_show_eps > 0:
+                    sw[k] = max(int(sw.get(k) or 0), tot_show_eps)
         elif s_num > 0:
             for k in keys:
                 if mark_watched:
@@ -1515,12 +1552,81 @@ def _find_next_episode_info(cfg, media_id="", series_title="", season=0, episode
     }
 
 
+def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="", season="", episode=""):
+    manifest_url = cfg.get("manifest_url") or ""
+    reborn_url = cfg.get("reborn_manifest_url") or ""
+    endpoints = []
+    if manifest_url:
+        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P"))
+    if reborn_url:
+        reborn_id = direct_media_id if str(direct_media_id).startswith("reborn:") else media_id
+        if media_type == "series" and season and episode and reborn_id.count(":") < 2:
+            reborn_id = f"{reborn_id}:{int(season)}:{int(episode)}"
+        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn", "R"))
+
+    raw_streams = []
+    if len(endpoints) == 1:
+        raw_streams = fetch_streams_from_endpoint(endpoints[0][0], endpoints[0][1], provider_code=endpoints[0][2])
+    elif len(endpoints) > 1:
+        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
+            futures = [
+                pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl, ep_code)
+                for ep_url, ep_lbl, ep_code in endpoints
+            ]
+            for fut in as_completed(futures):
+                try:
+                    raw_streams.extend(fut.result() or [])
+                except Exception:
+                    pass
+    return raw_streams
+
+
 def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="series", poster="", background="", clearlogo=""):
     if not isinstance(next_info, dict):
         return
-    xbmc.sleep(800)
+    xbmc.sleep(500)
+
+    next_media_id = str(next_info.get("media_id") or "").strip()
+    next_s = str(next_info.get("season") or "")
+    next_e = str(next_info.get("episode") or "")
+    ep_lbl = str(next_info.get("display_label") or f"{next_s}x{int(next_e or 0):02d}").strip()
+    full_next_title = str(next_info.get("full_title") or ep_lbl).strip()
+    clean_s_title = str(next_info.get("series_title") or "").strip()
+    dur_sec = int(next_info.get("duration_sec") or 0)
+
+    cancel_event = threading.Event()
+    prefetch_done = threading.Event()
+    prefetch_holder = {"raw_streams": []}
+
+    def _prefetch_worker():
+        if cancel_event.is_set() or not next_media_id:
+            prefetch_done.set()
+            return
+        bridged_next = bridge_foreign_id_to_pelis(
+            cfg,
+            next_media_id,
+            meta_type=meta_type or "series",
+            title=clean_s_title or full_next_title,
+        )
+        if cancel_event.is_set():
+            prefetch_done.set()
+            return
+        st = _collect_raw_streams_for_target(
+            cfg,
+            media_type="series",
+            media_id=bridged_next,
+            direct_media_id=next_media_id,
+            season=next_s,
+            episode=next_e,
+        )
+        if not cancel_event.is_set():
+            prefetch_holder["raw_streams"] = st
+            prefetch_holder["bridged_id"] = bridged_next
+        prefetch_done.set()
+
+    threading.Thread(target=_prefetch_worker, daemon=True).start()
+
     progress = xbmcgui.DialogProgress()
-    ep_lbl = str(next_info.get("display_label") or f"{next_info.get('season')}x{int(next_info.get('episode') or 0):02d}").strip()
     progress.create(
         "Siguiente capítulo",
         f"Reproduciendo automáticamente siguiente capítulo en 5s...\n{ep_lbl}",
@@ -1550,26 +1656,78 @@ def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="se
         pass
 
     if cancelled:
+        cancel_event.set()
         log(f"Reproducción automática del siguiente capítulo cancelada por el usuario ({ep_lbl}).")
         return
 
-    next_url = build_plugin_url({
-        "action": "play",
-        "source": source or "pelis",
-        "meta_type": meta_type or "series",
-        "media_type": "series",
-        "media_id": str(next_info.get("media_id") or ""),
-        "title": str(next_info.get("full_title") or ep_lbl),
-        "series_title": str(next_info.get("series_title") or ""),
-        "season": str(next_info.get("season") or ""),
-        "episode": str(next_info.get("episode") or ""),
-        "duration_sec": str(next_info.get("duration_sec") or "") if int(next_info.get("duration_sec") or 0) > 0 else "",
-        "poster": poster,
-        "background": background,
-        "clearlogo": clearlogo,
-    })
-    log(f"Abriendo lista de enlaces del siguiente capítulo: {next_url}")
-    xbmc.executebuiltin(f"RunPlugin({next_url})")
+    wait_deadline = time.time() + 4.0
+    while not prefetch_done.is_set() and time.time() < wait_deadline:
+        xbmc.sleep(50)
+
+    raw_streams = prefetch_holder.get("raw_streams") or []
+    bridged_id = prefetch_holder.get("bridged_id") or next_media_id
+
+    if not raw_streams and prefetch_done.is_set():
+        next_url = build_plugin_url({
+            "action": "play",
+            "source": source or "pelis",
+            "meta_type": meta_type or "series",
+            "media_type": "series",
+            "media_id": next_media_id,
+            "title": full_next_title,
+            "series_title": clean_s_title,
+            "season": next_s,
+            "episode": next_e,
+            "duration_sec": str(dur_sec) if dur_sec > 0 else "",
+            "poster": poster,
+            "background": background,
+            "clearlogo": clearlogo,
+        })
+        xbmc.executebuiltin(f"RunPlugin({next_url})")
+        return
+
+    if not raw_streams:
+        notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
+        return
+
+    streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
+    labels = [format_stream_label(s) for s in streams]
+
+    idx = xbmcgui.Dialog().select(f"Selecciona enlace: {full_next_title}", labels)
+    if idx < 0:
+        return
+
+    chosen = streams[idx]
+    final_url = resolve_stream_target(chosen, cfg.get("ad_apikey") or "", bool(cfg.get("resolve_unrestricted")))
+    if not final_url:
+        notify(ADDON_NAME, "No se pudo resolver el enlace", xbmcgui.NOTIFICATION_ERROR)
+        return
+
+    item = xbmcgui.ListItem(label=full_next_title, path=final_url)
+    item.setPath(final_url)
+    item.setProperty("IsPlayable", "true")
+    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+    if art:
+        item.setArt(art)
+
+    if get_trakt_access_token(cfg, notify_missing=False):
+        monitor_playback_for_trakt(
+            cfg,
+            media_id=bridged_id,
+            media_type="series",
+            title=full_next_title,
+            season=next_s,
+            episode=next_e,
+            resume_start_sec=0.0,
+            source=source,
+            meta_type=meta_type or "series",
+            series_title=clean_s_title,
+            poster=poster,
+            background=background,
+            clearlogo=clearlogo,
+        )
+
+    xbmc.Player().play(final_url, item)
 
 
 def monitor_playback_for_trakt(
@@ -3352,9 +3510,16 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
 
         if is_series:
             seasons_m = t_info.get("seasons_meta") if isinstance(t_info.get("seasons_meta"), dict) else {}
-            for k_s, s_val in seasons_m.items():
-                if parse_int_safe(k_s, default=-1) > 0 and isinstance(s_val, dict):
+            pos_seasons = [
+                (parse_int_safe(k_s, default=-1), s_val)
+                for k_s, s_val in seasons_m.items()
+                if parse_int_safe(k_s, default=-1) > 0 and isinstance(s_val, dict)
+            ]
+            if pos_seasons:
+                for _, s_val in pos_seasons:
                     show_total_eps += parse_int_safe(s_val.get("episode_count"), default=0)
+            elif "0" in seasons_m and isinstance(seasons_m["0"], dict):
+                show_total_eps += parse_int_safe(seasons_m["0"].get("episode_count"), default=0)
 
             w_orig = get_show_watched_count(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=orig_title)
             w_es = get_show_watched_count(cfg, media_id=item_id, imdb_id=imdb_id, tmdb_id=tmdb_id, title=base_title)
@@ -4709,29 +4874,14 @@ def play_media(cfg, params):
             if choice == 0:
                 resume_start_sec = float(res_sec_val)
 
-    endpoints = []
-    if manifest_url:
-        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P"))
-    if reborn_url:
-        reborn_id = direct_media_id if direct_media_id.startswith("reborn:") else media_id
-        if media_type == "series" and season and episode and reborn_id.count(":") < 2:
-            reborn_id = f"{reborn_id}:{int(season)}:{int(episode)}"
-        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn", "R"))
-
-    raw_streams = []
-    if len(endpoints) == 1:
-        raw_streams = fetch_streams_from_endpoint(endpoints[0][0], endpoints[0][1], provider_code=endpoints[0][2])
-    elif len(endpoints) > 1:
-        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
-            futures = [
-                pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl, ep_code)
-                for ep_url, ep_lbl, ep_code in endpoints
-            ]
-            for fut in as_completed(futures):
-                try:
-                    raw_streams.extend(fut.result() or [])
-                except Exception:
-                    pass
+    raw_streams = _collect_raw_streams_for_target(
+        cfg,
+        media_type=media_type,
+        media_id=media_id,
+        direct_media_id=direct_media_id,
+        season=season,
+        episode=episode,
+    )
 
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
