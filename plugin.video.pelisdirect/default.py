@@ -1107,45 +1107,91 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
 
 def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
-    ids = info["ids"]
+    ids = dict(info["ids"] or {})
     if not ids:
         return False
 
     clamped = max(1.0, min(89.9, round(float(progress_pct), 2)))
-    if info["is_series"]:
-        if info["season"] <= 0 or info["episode"] <= 0:
-            return False
-        body = {
-            "show": {"ids": ids},
-            "episode": {"season": info["season"], "number": info["episode"]},
-            "progress": clamped,
-        }
-    else:
-        body = {
-            "movie": {"ids": ids},
+    clean_title = str(info.get("title") or title or "").strip()
+
+    if "tmdb" not in ids and ids.get("imdb"):
+        resolved_tmdb = resolve_tmdb_id_from_imdb(ids["imdb"], is_series=bool(info["is_series"]))
+        if resolved_tmdb and re.sub(r"\D", "", str(resolved_tmdb)):
+            ids["tmdb"] = int(re.sub(r"\D", "", str(resolved_tmdb)))
+    elif "imdb" not in ids and ids.get("tmdb"):
+        resolved_imdb, resolved_title, _ = resolve_metadata_from_tmdb_id(ids["tmdb"], is_series=bool(info["is_series"]))
+        if resolved_imdb and str(resolved_imdb).startswith("tt"):
+            ids["imdb"] = str(resolved_imdb).strip()
+        if not clean_title and resolved_title:
+            clean_title = str(resolved_title).strip()
+
+    def _build_body(id_dict):
+        if info["is_series"]:
+            if info["season"] <= 0 or info["episode"] <= 0:
+                return None
+            show_obj = {"ids": id_dict}
+            if clean_title:
+                show_obj["title"] = clean_title
+            return {
+                "show": show_obj,
+                "episode": {"season": info["season"], "number": info["episode"]},
+                "progress": clamped,
+            }
+        movie_obj = {"ids": id_dict}
+        if clean_title:
+            movie_obj["title"] = clean_title
+        return {
+            "movie": movie_obj,
             "progress": clamped,
         }
 
-    res = trakt_request("POST", "/sync/playback", cfg, payload=body, auth_required=True, notify_missing=False)
-    if res is not None:
-        db = _load_trakt_db_disk()
-        pb = dict(db.get("playback") or {})
-        rec = {"progress": clamped, "playback_id": None}
-        if info["is_series"]:
-            if ids.get("imdb"):
-                pb[f"{ids['imdb']}:{info['season']}:{info['episode']}"] = rec
-            if ids.get("tmdb"):
-                pb[f"tmdb:{ids['tmdb']}:{info['season']}:{info['episode']}"] = rec
-        else:
-            if ids.get("imdb"):
-                pb[ids["imdb"]] = rec
-            if ids.get("tmdb"):
-                pb[f"tmdb:{ids['tmdb']}"] = rec
-        db["playback"] = pb
-        db["last_check_ts"] = time.time()
-        _save_trakt_db_disk(db)
-        return True
-    return False
+    body = _build_body(ids)
+    if not body:
+        return False
+
+    res, _ = trakt_request_with_headers("POST", "/sync/playback", cfg, payload=body, auth_required=True, notify_missing=False)
+    synced_remote = res is not None
+
+    if not synced_remote and len(ids) > 1:
+        for single_key in ("tmdb", "imdb"):
+            if single_key in ids:
+                alt_body = _build_body({single_key: ids[single_key]})
+                if alt_body:
+                    res_alt, _ = trakt_request_with_headers(
+                        "POST",
+                        "/sync/playback",
+                        cfg,
+                        payload=alt_body,
+                        auth_required=True,
+                        notify_missing=False,
+                    )
+                    if res_alt is not None:
+                        synced_remote = True
+                        break
+
+    db = _load_trakt_db_disk(force_reload=True)
+    pb = dict(db.get("playback") or {})
+    rec = {"progress": clamped, "playback_id": None}
+    if info["is_series"]:
+        if ids.get("imdb"):
+            pb[f"{ids['imdb']}:{info['season']}:{info['episode']}"] = rec
+        if ids.get("tmdb"):
+            pb[f"tmdb:{ids['tmdb']}:{info['season']}:{info['episode']}"] = rec
+    else:
+        if ids.get("imdb"):
+            pb[ids["imdb"]] = rec
+        if ids.get("tmdb"):
+            pb[f"tmdb:{ids['tmdb']}"] = rec
+    db["playback"] = pb
+    db["last_check_ts"] = time.time()
+    _save_trakt_db_disk(db)
+
+    if not synced_remote:
+        log(
+            f"Trakt rechazó POST /sync/playback para '{clean_title or media_id}' ({ids}); guardado en caché local playback.",
+            xbmc.LOGWARNING,
+        )
+    return True
 
 
 def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
