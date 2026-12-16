@@ -2635,8 +2635,6 @@ def apply_meta_artwork_and_info(
             pass
         try:
             list_item.setProperties({
-                "ResumeTime": str(int(round(res_sec))),
-                "TotalTime": str(int(round(tot_sec))),
                 "PercentPlayed": str(int(round(pct))),
                 "percentplayed": str(int(round(pct))),
                 "IsResumable": "true",
@@ -4394,8 +4392,6 @@ def list_season_episodes(cfg, params):
                     pass
                 try:
                     li.setProperties({
-                        "ResumeTime": str(int(round(res_sec))),
-                        "TotalTime": str(int(round(tot_sec))),
                         "PercentPlayed": str(int(round(pct))),
                         "percentplayed": str(int(round(pct))),
                         "IsResumable": "true",
