@@ -32,6 +32,7 @@ STREAM_EMPTY_TTL = 1800
 WIDGET_MAX_ITEMS = 25
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
+TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
 TRAKT_AUTO_CHECK_SECONDS = 1800
 TRAKT_FULL_SYNC_SECONDS = 86400
 TRAKT_PAGE_LIMIT = 250
@@ -1126,43 +1127,56 @@ def _resolve_ids_for_trakt(info, media_id="", title=""):
     return ids, clean_title
 
 
-def send_trakt_scrobble_start(cfg, progress_pct=1.0, media_id="", media_type="movie", title="", season="", episode=""):
-    def _bg():
+def _build_scrobble_payload(info, ids, clean_title, pct):
+    if info["is_series"]:
+        if info["season"] <= 0 or info["episode"] <= 0:
+            return None
+        show_obj = {"ids": ids}
+        if clean_title:
+            show_obj["title"] = clean_title
+        return {
+            "show": show_obj,
+            "episode": {"season": info["season"], "number": info["episode"]},
+            "progress": pct,
+        }
+    movie_obj = {"ids": ids}
+    if clean_title:
+        movie_obj["title"] = clean_title
+    return {
+        "movie": movie_obj,
+        "progress": pct,
+    }
+
+
+def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", media_type="movie", title="", season="", episode="", background=True):
+    act = str(action_name or "").strip().lower()
+    if act not in ("start", "pause", "stop"):
+        return False
+
+    def _run():
         info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
         ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
         if not ids:
-            return
-        pct = max(0.0, min(99.0, round(float(progress_pct or 1.0), 2)))
-        if info["is_series"]:
-            if info["season"] <= 0 or info["episode"] <= 0:
-                return
-            show_obj = {"ids": ids}
-            if clean_title:
-                show_obj["title"] = clean_title
-            body = {
-                "show": show_obj,
-                "episode": {"season": info["season"], "number": info["episode"]},
-                "progress": pct,
-            }
-        else:
-            movie_obj = {"ids": ids}
-            if clean_title:
-                movie_obj["title"] = clean_title
-            body = {
-                "movie": movie_obj,
-                "progress": pct,
-            }
-        trakt_request_with_headers(
+            return False
+        pct = max(0.0, min(100.0, round(float(progress_pct or 0.0), 2)))
+        body = _build_scrobble_payload(info, ids, clean_title, pct)
+        if not body:
+            return False
+        res, _ = trakt_request_with_headers(
             "POST",
-            "/scrobble/start",
+            f"/scrobble/{act}",
             cfg,
             payload=body,
             auth_required=True,
             notify_missing=False,
             timeout_sec=4.0,
         )
+        return res is not None
 
-    threading.Thread(target=_bg, daemon=True).start()
+    if background:
+        threading.Thread(target=_run, daemon=True).start()
+        return True
+    return _run()
 
 
 def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
@@ -1845,9 +1859,11 @@ def monitor_playback_for_trakt(
         saw_playback = False
         active_seconds = 0
         start_sent = False
+        paused_sent = False
         seeked_done = float(resume_start_sec or 0.0) <= 5.0
         last_progress = 0.0
         max_progress = 0.0
+        clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip() or title
 
         for _ in range(14400):
             if not player.isPlayingVideo():
@@ -1872,31 +1888,73 @@ def monitor_playback_for_trakt(
                     last_progress = ratio
                     if ratio > max_progress:
                         max_progress = ratio
+
+                    pct_now = max(1.0, min(99.0, ratio * 100.0))
                     if not start_sent and active_seconds >= 4:
                         start_sent = True
-                        send_trakt_scrobble_start(
+                        send_trakt_scrobble_action(
+                            "start",
                             cfg,
-                            progress_pct=max(1.0, ratio * 100.0),
+                            progress_pct=pct_now,
                             media_id=media_id,
                             media_type=media_type,
-                            title=re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip() or title,
+                            title=clean_show_title,
                             season=season,
                             episode=episode,
+                            background=True,
+                        )
+
+                    is_paused = bool(xbmc.getCondVisibility("Player.Paused"))
+                    if is_paused and start_sent and not paused_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
+                        paused_sent = True
+                        send_trakt_scrobble_action(
+                            "pause",
+                            cfg,
+                            progress_pct=pct_now,
+                            media_id=media_id,
+                            media_type=media_type,
+                            title=clean_show_title,
+                            season=season,
+                            episode=episode,
+                            background=True,
+                        )
+                    elif (not is_paused) and paused_sent:
+                        paused_sent = False
+                        send_trakt_scrobble_action(
+                            "start",
+                            cfg,
+                            progress_pct=pct_now,
+                            media_id=media_id,
+                            media_type=media_type,
+                            title=clean_show_title,
+                            season=season,
+                            episode=episode,
+                            background=True,
                         )
             except Exception:
                 pass
             xbmc.sleep(1000)
 
-        clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip()
-
         if max_progress >= TRAKT_WATCH_THRESHOLD:
             log(f"Reproducción alcanzó {max_progress*100:.1f}% (>=90%). Marcando en Trakt silenciosamente: {title or media_id}")
+            if start_sent:
+                send_trakt_scrobble_action(
+                    "stop",
+                    cfg,
+                    progress_pct=min(100.0, max_progress * 100.0),
+                    media_id=media_id,
+                    media_type=media_type,
+                    title=clean_show_title,
+                    season=season,
+                    episode=episode,
+                    background=False,
+                )
             ok = send_trakt_watched_state(
                 cfg,
                 mark_watched=True,
                 media_id=media_id,
                 media_type=media_type,
-                title=clean_show_title or title,
+                title=clean_show_title,
                 season=season,
                 episode=episode,
                 silent=True,
@@ -1907,7 +1965,7 @@ def monitor_playback_for_trakt(
                 next_info = _find_next_episode_info(
                     cfg,
                     media_id=media_id,
-                    series_title=clean_show_title or title,
+                    series_title=clean_show_title,
                     season=season,
                     episode=episode,
                     source=source,
@@ -1926,15 +1984,27 @@ def monitor_playback_for_trakt(
                 )
             elif ok:
                 trigger_kodi_widgets_refresh(delay_ms=1100, reload_skin=False)
-        elif last_progress >= 0.01:
+        elif last_progress >= TRAKT_PROGRESS_MIN_THRESHOLD:
             pct = last_progress * 100.0
             log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
+            if start_sent:
+                send_trakt_scrobble_action(
+                    "stop",
+                    cfg,
+                    progress_pct=min(89.9, pct),
+                    media_id=media_id,
+                    media_type=media_type,
+                    title=clean_show_title,
+                    season=season,
+                    episode=episode,
+                    background=False,
+                )
             ok_pb = send_trakt_playback_progress(
                 cfg,
                 progress_pct=pct,
                 media_id=media_id,
                 media_type=media_type,
-                title=clean_show_title or title,
+                title=clean_show_title,
                 season=season,
                 episode=episode,
             )
