@@ -156,10 +156,11 @@ def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
             win.setProperty("TMDbHelper.Widgets.Reload", ts)
         except Exception:
             pass
-        try:
-            xbmc.executebuiltin("Container.Refresh")
-        except Exception:
-            pass
+        if not xbmc.getCondVisibility("Window.IsVisible(videoosd) | Window.IsVisible(fullscreenvideo)"):
+            try:
+                xbmc.executebuiltin("Container.Refresh")
+            except Exception:
+                pass
 
     if delay_ms > 0:
         threading.Thread(target=_do_refresh, daemon=True).start()
@@ -1105,25 +1106,72 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
     return None
 
 
-def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
-    info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
-    ids = dict(info["ids"] or {})
-    if not ids:
-        return False
-
-    clamped = max(1.0, min(89.9, round(float(progress_pct), 2)))
+def _resolve_ids_for_trakt(info, media_id="", title=""):
+    ids = dict(info.get("ids") or {})
     clean_title = str(info.get("title") or title or "").strip()
+    if not ids:
+        return ids, clean_title
 
     if "tmdb" not in ids and ids.get("imdb"):
-        resolved_tmdb = resolve_tmdb_id_from_imdb(ids["imdb"], is_series=bool(info["is_series"]))
+        resolved_tmdb = resolve_tmdb_id_from_imdb(ids["imdb"], is_series=bool(info.get("is_series")))
         if resolved_tmdb and re.sub(r"\D", "", str(resolved_tmdb)):
             ids["tmdb"] = int(re.sub(r"\D", "", str(resolved_tmdb)))
     elif "imdb" not in ids and ids.get("tmdb"):
-        resolved_imdb, resolved_title, _ = resolve_metadata_from_tmdb_id(ids["tmdb"], is_series=bool(info["is_series"]))
+        resolved_imdb, resolved_title, _ = resolve_metadata_from_tmdb_id(ids["tmdb"], is_series=bool(info.get("is_series")))
         if resolved_imdb and str(resolved_imdb).startswith("tt"):
             ids["imdb"] = str(resolved_imdb).strip()
         if not clean_title and resolved_title:
             clean_title = str(resolved_title).strip()
+
+    return ids, clean_title
+
+
+def send_trakt_scrobble_start(cfg, progress_pct=1.0, media_id="", media_type="movie", title="", season="", episode=""):
+    def _bg():
+        info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
+        ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+        if not ids:
+            return
+        pct = max(0.0, min(99.0, round(float(progress_pct or 1.0), 2)))
+        if info["is_series"]:
+            if info["season"] <= 0 or info["episode"] <= 0:
+                return
+            show_obj = {"ids": ids}
+            if clean_title:
+                show_obj["title"] = clean_title
+            body = {
+                "show": show_obj,
+                "episode": {"season": info["season"], "number": info["episode"]},
+                "progress": pct,
+            }
+        else:
+            movie_obj = {"ids": ids}
+            if clean_title:
+                movie_obj["title"] = clean_title
+            body = {
+                "movie": movie_obj,
+                "progress": pct,
+            }
+        trakt_request_with_headers(
+            "POST",
+            "/scrobble/start",
+            cfg,
+            payload=body,
+            auth_required=True,
+            notify_missing=False,
+            timeout_sec=4.0,
+        )
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
+    info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
+    ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+    if not ids:
+        return False
+
+    clamped = max(1.0, min(89.9, round(float(progress_pct), 2)))
 
     def _build_body(id_dict):
         if info["is_series"]:
@@ -1795,6 +1843,8 @@ def monitor_playback_for_trakt(
         xbmc.sleep(2500)
         player = xbmc.Player()
         saw_playback = False
+        active_seconds = 0
+        start_sent = False
         seeked_done = float(resume_start_sec or 0.0) <= 5.0
         last_progress = 0.0
         max_progress = 0.0
@@ -1806,6 +1856,7 @@ def monitor_playback_for_trakt(
                 xbmc.sleep(500)
                 continue
             saw_playback = True
+            active_seconds += 1
             try:
                 total_time = float(player.getTotalTime() or 0.0)
                 if not seeked_done and total_time > 30.0 and float(resume_start_sec or 0.0) > 5.0:
@@ -1821,6 +1872,17 @@ def monitor_playback_for_trakt(
                     last_progress = ratio
                     if ratio > max_progress:
                         max_progress = ratio
+                    if not start_sent and active_seconds >= 4:
+                        start_sent = True
+                        send_trakt_scrobble_start(
+                            cfg,
+                            progress_pct=max(1.0, ratio * 100.0),
+                            media_id=media_id,
+                            media_type=media_type,
+                            title=re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip() or title,
+                            season=season,
+                            episode=episode,
+                        )
             except Exception:
                 pass
             xbmc.sleep(1000)
@@ -1863,7 +1925,7 @@ def monitor_playback_for_trakt(
                     clearlogo=clearlogo,
                 )
             elif ok:
-                trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
+                trigger_kodi_widgets_refresh(delay_ms=1100, reload_skin=False)
         elif last_progress >= 0.01:
             pct = last_progress * 100.0
             log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
@@ -1877,7 +1939,7 @@ def monitor_playback_for_trakt(
                 episode=episode,
             )
             if ok_pb:
-                trigger_kodi_widgets_refresh(delay_ms=250, reload_skin=False)
+                trigger_kodi_widgets_refresh(delay_ms=1100, reload_skin=False)
 
     threading.Thread(target=_worker, daemon=True).start()
 
