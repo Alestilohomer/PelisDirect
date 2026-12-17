@@ -33,7 +33,7 @@ WIDGET_MAX_ITEMS = 25
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
-TRAKT_SEEK_JUMP_THRESHOLD = 0.025
+TRAKT_SEEK_JUMP_THRESHOLD = 0.015
 TRAKT_AUTO_CHECK_SECONDS = 1800
 TRAKT_FULL_SYNC_SECONDS = 86400
 TRAKT_PAGE_LIMIT = 250
@@ -789,7 +789,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 continue
             pct = float(entry.get("progress") or 0.0)
             pb_id = entry.get("id")
-            if pct <= 0.0 or pct >= 99.0:
+            if pct <= 0.0 or pct >= 90.0:
                 continue
             itype = str(entry.get("type") or "movie").strip().lower()
             if itype == "episode":
@@ -1136,7 +1136,7 @@ def _has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id="")
         return False
 
     for k, rec in pb_map.items():
-        if isinstance(rec, dict) and float(rec.get("progress") or 0.0) >= 0.5:
+        if isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0:
             if any(str(k).startswith(p) for p in prefixes):
                 return True
     return False
@@ -1167,20 +1167,34 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
         if clean_tmdb:
             keys.append(f"tmdb:{clean_tmdb}")
 
+    stale_keys = []
+    matched = None
     for k in keys:
         rec = pb_map.get(k)
         if isinstance(rec, dict):
             pct = float(rec.get("progress") or 0.0)
-            if 0.5 <= pct < 90.0:
+            if pct >= 90.0:
+                stale_keys.append(k)
+                continue
+            if 0.5 <= pct < 90.0 and matched is None:
                 eff_total = float(duration_sec or 5400)
                 resume_sec = (pct / 100.0) * eff_total
-                return {
+                matched = {
                     "progress": pct,
                     "resume_sec": resume_sec,
                     "total_sec": eff_total,
                     "playback_id": rec.get("playback_id"),
                 }
-    return None
+
+    if stale_keys:
+        db = _load_trakt_db_disk(force_reload=True)
+        pb_disk = dict(db.get("playback") or {})
+        for sk in stale_keys:
+            pb_disk.pop(sk, None)
+        db["playback"] = pb_disk
+        _save_trakt_db_disk(db)
+
+    return matched
 
 
 def _resolve_ids_for_trakt(info, media_id="", title=""):
@@ -1257,55 +1271,11 @@ def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", 
 
 def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
-    ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+    ids, _ = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
     if not ids:
         return False
 
     clamped = max(1.0, min(89.9, round(float(progress_pct), 2)))
-
-    def _build_body(id_dict):
-        if info["is_series"]:
-            if info["season"] <= 0 or info["episode"] <= 0:
-                return None
-            show_obj = {"ids": id_dict}
-            if clean_title:
-                show_obj["title"] = clean_title
-            return {
-                "show": show_obj,
-                "episode": {"season": info["season"], "number": info["episode"]},
-                "progress": clamped,
-            }
-        movie_obj = {"ids": id_dict}
-        if clean_title:
-            movie_obj["title"] = clean_title
-        return {
-            "movie": movie_obj,
-            "progress": clamped,
-        }
-
-    body = _build_body(ids)
-    if not body:
-        return False
-
-    res, _ = trakt_request_with_headers("POST", "/sync/playback", cfg, payload=body, auth_required=True, notify_missing=False)
-    synced_remote = res is not None
-
-    if not synced_remote and len(ids) > 1:
-        for single_key in ("tmdb", "imdb"):
-            if single_key in ids:
-                alt_body = _build_body({single_key: ids[single_key]})
-                if alt_body:
-                    res_alt, _ = trakt_request_with_headers(
-                        "POST",
-                        "/sync/playback",
-                        cfg,
-                        payload=alt_body,
-                        auth_required=True,
-                        notify_missing=False,
-                    )
-                    if res_alt is not None:
-                        synced_remote = True
-                        break
 
     db = _load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
@@ -1323,12 +1293,6 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
     db["playback"] = pb
     db["last_check_ts"] = time.time()
     _save_trakt_db_disk(db)
-
-    if not synced_remote:
-        log(
-            f"Trakt rechazó POST /sync/playback para '{clean_title or media_id}' ({ids}); guardado en caché local playback.",
-            xbmc.LOGWARNING,
-        )
     return True
 
 
@@ -1404,6 +1368,30 @@ def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is
                 notify_missing=False,
                 timeout_sec=4.0,
             )
+
+
+def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", season="", episode="", silent=False):
+    info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
+    ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+    if not ids:
+        if not silent:
+            notify(ADDON_NAME, "Sin ID válido para restablecer progreso", xbmcgui.NOTIFICATION_WARNING)
+        return False
+
+    clear_trakt_playback_if_present(
+        cfg,
+        media_id=media_id,
+        imdb_id=str(ids.get("imdb") or ""),
+        tmdb_id=str(ids.get("tmdb") or ""),
+        is_series=bool(info.get("is_series")),
+        season=info.get("season") or season,
+        episode=info.get("episode") or episode,
+        delete_remote=True,
+    )
+    if not silent:
+        lbl = clean_title or title or media_id
+        notify(ADDON_NAME, f"Progreso restablecido: {lbl}", xbmcgui.NOTIFICATION_INFO)
+    return True
 
 
 def authorize_trakt_dialog(cfg):
@@ -1661,7 +1649,7 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
 
 def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="movie", title="", season="", episode="", silent=False):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
-    ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+    ids, _ = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
     payload = build_trakt_sync_payload(
         media_id=media_id,
         media_type=media_type,
@@ -2978,9 +2966,11 @@ def add_trakt_context_menu(list_item, media_id="", media_type="movie", title="",
     }
     url_watched = build_plugin_url({"action": "trakt_set_watched", **common, "watched": "1"})
     url_unwatched = build_plugin_url({"action": "trakt_set_watched", **common, "watched": "0"})
+    url_reset_prog = build_plugin_url({"action": "trakt_reset_progress", **common})
     list_item.addContextMenuItems([
         ("Marcar como visto en Trakt", f"RunPlugin({url_watched})"),
         ("Quitar visto en Trakt", f"RunPlugin({url_unwatched})"),
+        ("Restablecer progreso en Trakt", f"RunPlugin({url_reset_prog})"),
     ])
 
 
@@ -3879,6 +3869,13 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
                     imdb_id=imdb_id,
                     tmdb_id=tmdb_id,
                     title=orig_title,
+                    is_series=False,
+                ) or is_item_watched_in_trakt(
+                    cfg,
+                    media_id=item_id,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    title=base_title,
                     is_series=False,
                 )
 
@@ -5192,7 +5189,7 @@ def play_media(cfg, params):
             episode=episode,
             duration_sec=known_duration_sec,
         )
-        if isinstance(res_info, dict) and float(res_info.get("progress") or 0.0) > 0.0:
+        if isinstance(res_info, dict) and 0.5 <= float(res_info.get("progress") or 0.0) < 90.0:
             pct_val = float(res_info["progress"])
             est_total = float(known_duration_sec or (5400 if media_type == "movie" else 2700))
             res_sec_val = (pct_val / 100.0) * est_total
@@ -5307,6 +5304,19 @@ def main():
         ok = send_trakt_watched_state(
             cfg,
             mark_watched=(str(params.get("watched") or "1") == "1"),
+            media_id=clean_val(params.get("media_id")),
+            media_type=clean_val(params.get("media_type")),
+            title=clean_val(params.get("title")),
+            season=clean_val(params.get("season")),
+            episode=clean_val(params.get("episode")),
+            silent=False,
+        )
+        if ok:
+            trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False)
+        close_handle(succeeded=False)
+    elif action == "trakt_reset_progress":
+        ok = reset_trakt_progress_state(
+            cfg,
             media_id=clean_val(params.get("media_id")),
             media_type=clean_val(params.get("media_type")),
             title=clean_val(params.get("title")),
