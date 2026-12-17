@@ -156,6 +156,7 @@ def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
             ts = str(int(time.time() * 1000))
             win.setProperty("Widgets.Reload", ts)
             win.setProperty("TMDbHelper.Widgets.Reload", ts)
+            win.setProperty("PelisDirect.Widgets.Reload", ts)
         except Exception:
             pass
         if not xbmc.getCondVisibility("Window.IsVisible(videoosd) | Window.IsVisible(fullscreenvideo)"):
@@ -168,6 +169,13 @@ def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
         threading.Thread(target=_do_refresh, daemon=True).start()
     else:
         _do_refresh()
+
+
+def invalidate_state_caches_and_refresh(delay_ms=0):
+    global _TRAKT_DB_MEM
+    with _TRAKT_SHOW_PROG_LOCK:
+        _TRAKT_DB_MEM = None
+    trigger_kodi_widgets_refresh(delay_ms=delay_ms, reload_skin=False)
 
 
 def format_seconds_hhmmss(seconds_val):
@@ -1472,7 +1480,9 @@ def authorize_trakt_dialog(cfg):
         pass
 
     if authorized:
-        sync_trakt_database(cfg, show_progress=True, notify_result=True)
+        ok_s, _, _ = sync_trakt_database(cfg, show_progress=True, notify_result=True)
+        if ok_s:
+            invalidate_state_caches_and_refresh(delay_ms=300)
     else:
         notify(ADDON_NAME, "Autorización de Trakt cancelada o caducada", xbmcgui.NOTIFICATION_WARNING)
 
@@ -2133,7 +2143,7 @@ def monitor_playback_for_trakt(
                     clearlogo=clearlogo,
                 )
             elif ok:
-                trigger_kodi_widgets_refresh(delay_ms=1100, reload_skin=False)
+                invalidate_state_caches_and_refresh(delay_ms=1100)
         elif final_ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
             pct = final_ratio * 100.0
             log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
@@ -2159,7 +2169,7 @@ def monitor_playback_for_trakt(
                 episode=episode,
             )
             if ok_pb:
-                trigger_kodi_widgets_refresh(delay_ms=1100, reload_skin=False)
+                invalidate_state_caches_and_refresh(delay_ms=1100)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -3101,7 +3111,7 @@ def list_root_catalogs(cfg, force_refresh=False):
 
     if HANDLE < 0:
         if force_refresh:
-            trigger_kodi_widgets_refresh()
+            invalidate_state_caches_and_refresh()
         return
 
     main_logo = pelis_logo or reborn_logo
@@ -5317,7 +5327,9 @@ def main():
         authorize_trakt_dialog(cfg)
         close_handle(succeeded=False)
     elif action == "trakt_sync":
-        sync_trakt_database(cfg, show_progress=True, notify_result=True)
+        ok_s, _, _ = sync_trakt_database(cfg, show_progress=True, notify_result=True)
+        if ok_s:
+            invalidate_state_caches_and_refresh(delay_ms=300)
         close_handle(succeeded=False)
     elif action == "section_menu":
         list_section_menu(cfg, params)
@@ -5343,7 +5355,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False)
+            invalidate_state_caches_and_refresh(delay_ms=200)
         close_handle(succeeded=False)
     elif action == "trakt_reset_progress":
         ok = reset_trakt_progress_state(
@@ -5356,7 +5368,7 @@ def main():
             silent=False,
         )
         if ok:
-            trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False)
+            invalidate_state_caches_and_refresh(delay_ms=200)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
