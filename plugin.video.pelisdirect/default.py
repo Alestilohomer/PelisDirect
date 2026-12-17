@@ -33,7 +33,7 @@ WIDGET_MAX_ITEMS = 25
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
-TRAKT_SEEK_JUMP_THRESHOLD = 0.03
+TRAKT_SEEK_JUMP_THRESHOLD = 0.025
 TRAKT_AUTO_CHECK_SECONDS = 1800
 TRAKT_FULL_SYNC_SECONDS = 86400
 TRAKT_PAGE_LIMIT = 250
@@ -1305,7 +1305,7 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
                     )
                     if res_alt is not None:
                         synced_remote = True
-                    break
+                        break
 
     db = _load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
@@ -1332,8 +1332,8 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
     return True
 
 
-def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0):
-    db = _load_trakt_db_disk()
+def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, delete_remote=False):
+    db = _load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
     clean_mid = clean_val(media_id)
     clean_imdb = clean_val(imdb_id)
@@ -1345,19 +1345,65 @@ def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is
 
     s_num = parse_int_safe(season, default=0)
     e_num = parse_int_safe(episode, default=0)
+    candidate_keys = []
     if is_series and s_num > 0 and e_num > 0:
         if clean_imdb:
-            pb.pop(f"{clean_imdb}:{s_num}:{e_num}", None)
+            candidate_keys.append(f"{clean_imdb}:{s_num}:{e_num}")
         if clean_tmdb:
-            pb.pop(f"tmdb:{clean_tmdb}:{s_num}:{e_num}", None)
+            candidate_keys.append(f"tmdb:{clean_tmdb}:{s_num}:{e_num}")
     else:
         if clean_imdb:
-            pb.pop(clean_imdb, None)
+            candidate_keys.append(clean_imdb)
         if clean_tmdb:
-            pb.pop(f"tmdb:{clean_tmdb}", None)
+            candidate_keys.append(f"tmdb:{clean_tmdb}")
+
+    pb_ids_to_delete = set()
+    for ck in candidate_keys:
+        rec = pb.pop(ck, None)
+        if isinstance(rec, dict) and rec.get("playback_id") not in (None, ""):
+            pb_ids_to_delete.add(str(rec.get("playback_id")).strip())
+
     db["playback"] = pb
     db["last_check_ts"] = time.time()
     _save_trakt_db_disk(db)
+
+    if delete_remote:
+        if not pb_ids_to_delete:
+            remote_pb = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False, timeout_sec=4.0)
+            if isinstance(remote_pb, list):
+                for entry in remote_pb:
+                    if not isinstance(entry, dict):
+                        continue
+                    pb_id_val = entry.get("id")
+                    if pb_id_val in (None, ""):
+                        continue
+                    etype = str(entry.get("type") or "movie").strip().lower()
+                    if is_series and etype == "episode":
+                        sh = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+                        ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
+                        ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
+                        if parse_int_safe(ep.get("season"), 0) == s_num and parse_int_safe(ep.get("number"), 0) == e_num:
+                            if (clean_imdb and str(ids.get("imdb") or "") == clean_imdb) or (
+                                clean_tmdb and str(ids.get("tmdb") or "") == clean_tmdb
+                            ):
+                                pb_ids_to_delete.add(str(pb_id_val).strip())
+                    elif (not is_series) and etype != "episode":
+                        mv = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
+                        ids = mv.get("ids") if isinstance(mv.get("ids"), dict) else {}
+                        if (clean_imdb and str(ids.get("imdb") or "") == clean_imdb) or (
+                            clean_tmdb and str(ids.get("tmdb") or "") == clean_tmdb
+                        ):
+                            pb_ids_to_delete.add(str(pb_id_val).strip())
+
+        for pb_id_str in pb_ids_to_delete:
+            trakt_request_with_headers(
+                "DELETE",
+                f"/sync/playback/{pb_id_str}",
+                cfg,
+                auth_required=True,
+                notify_missing=False,
+                timeout_sec=4.0,
+            )
 
 
 def authorize_trakt_dialog(cfg):
@@ -1614,6 +1660,8 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
 
 
 def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="movie", title="", season="", episode="", silent=False):
+    info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
+    ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
     payload = build_trakt_sync_payload(
         media_id=media_id,
         media_type=media_type,
@@ -1628,23 +1676,26 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
 
     endpoint = "/sync/history" if mark_watched else "/sync/history/remove"
     res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
+    _update_local_db_after_watched(
+        mark_watched=mark_watched,
+        media_id=media_id,
+        media_type=media_type,
+        title=title,
+        season=season,
+        episode=episode,
+    )
+    clear_trakt_playback_if_present(
+        cfg,
+        media_id=media_id,
+        imdb_id=str(ids.get("imdb") or ""),
+        tmdb_id=str(ids.get("tmdb") or ""),
+        is_series=bool(info.get("is_series")),
+        season=season,
+        episode=episode,
+        delete_remote=(not mark_watched),
+    )
+
     if res is not None:
-        _update_local_db_after_watched(
-            mark_watched=mark_watched,
-            media_id=media_id,
-            media_type=media_type,
-            title=title,
-            season=season,
-            episode=episode,
-        )
-        if mark_watched:
-            clear_trakt_playback_if_present(
-                cfg,
-                media_id=media_id,
-                is_series=(media_type in ("series", "tv", "show", "episode")),
-                season=season,
-                episode=episode,
-            )
         if not silent:
             s_num = parse_int_safe(season, default=0)
             e_num = parse_int_safe(episode, default=0)
@@ -1657,6 +1708,11 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
                 label = base_lbl
             msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
             notify(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO)
+        return True
+
+    if not mark_watched:
+        if not silent:
+            notify(ADDON_NAME, "Progreso y estado local restablecidos", xbmcgui.NOTIFICATION_INFO)
         return True
 
     if not silent:
@@ -1936,8 +1992,9 @@ def monitor_playback_for_trakt(
         active_seconds = 0
         start_sent = False
         paused_sent = False
+        seek_cooldown = 0
         seeked_done = float(resume_start_sec or 0.0) <= 5.0
-        last_progress = 0.0
+        last_progress = None
         max_progress = 0.0
         clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip() or title
 
@@ -1956,12 +2013,25 @@ def monitor_playback_for_trakt(
                     if target_seek > 5.0:
                         xbmc.sleep(600)
                         player.seekTime(target_seek)
+                        seek_cooldown = 3
                     seeked_done = True
+                    curr_after = float(player.getTime() or 0.0)
+                    if total_time > 0 and curr_after >= 0:
+                        last_progress = curr_after / total_time
+                        max_progress = max(max_progress, last_progress)
 
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
-                    jumped = abs(ratio - last_progress) >= TRAKT_SEEK_JUMP_THRESHOLD and active_seconds > 2
+                    if seek_cooldown > 0:
+                        seek_cooldown -= 1
+                        jumped = False
+                    elif last_progress is not None:
+                        expected_step = 1.0 / total_time
+                        jumped = abs((ratio - last_progress) - expected_step) >= TRAKT_SEEK_JUMP_THRESHOLD
+                    else:
+                        jumped = False
+
                     last_progress = ratio
                     if ratio > max_progress:
                         max_progress = ratio
@@ -2009,6 +2079,7 @@ def monitor_playback_for_trakt(
                             background=True,
                         )
                     elif jumped and start_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
+                        seek_cooldown = 2
                         send_trakt_scrobble_action(
                             "pause" if is_paused else "start",
                             cfg,
@@ -2025,6 +2096,7 @@ def monitor_playback_for_trakt(
                 pass
             xbmc.sleep(1000)
 
+        final_ratio = float(last_progress or 0.0)
         if max_progress >= TRAKT_WATCH_THRESHOLD:
             log(f"Reproducción alcanzó {max_progress*100:.1f}% (>=90%). Marcando en Trakt silenciosamente: {title or media_id}")
             if start_sent:
@@ -2074,8 +2146,8 @@ def monitor_playback_for_trakt(
                 )
             elif ok:
                 trigger_kodi_widgets_refresh(delay_ms=1100, reload_skin=False)
-        elif last_progress >= TRAKT_PROGRESS_MIN_THRESHOLD:
-            pct = last_progress * 100.0
+        elif final_ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
+            pct = final_ratio * 100.0
             log(f"Guardando progreso ({pct:.1f}%) en Trakt para: {title or media_id}")
             if start_sent:
                 send_trakt_scrobble_action(
