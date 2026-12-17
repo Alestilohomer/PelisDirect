@@ -2827,6 +2827,36 @@ def extract_year_value(meta_obj):
     return int(m.group(1)) if m else 0
 
 
+def _dedupe_metas(metas):
+    if not isinstance(metas, list):
+        return []
+    seen_keys = set()
+    deduped = []
+    for item in metas:
+        if not isinstance(item, dict):
+            continue
+        keys = []
+        iid = extract_imdb_id(item)
+        tid = extract_tmdb_id(item)
+        raw_id = clean_val(item.get("id"))
+        t_key = normalize_title_key(item.get("name") or item.get("title") or "")
+        yr = extract_year_value(item)
+        if iid:
+            keys.append(f"imdb:{iid}")
+        if tid:
+            keys.append(f"tmdb:{tid}")
+        if raw_id:
+            keys.append(f"id:{raw_id}")
+        if t_key:
+            keys.append(f"title:{t_key}:{yr}")
+        if keys and any(k in seen_keys for k in keys):
+            continue
+        for k in keys:
+            seen_keys.add(k)
+        deduped.append(item)
+    return deduped
+
+
 def apply_episode_counts_to_listitem(list_item, watched_count=0, total_count=0):
     w = int(watched_count or 0)
     t = int(total_count or 0)
@@ -3808,7 +3838,8 @@ def get_source_manifest(cfg, source):
 
 
 def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
-    limited_metas = metas[:WIDGET_MAX_ITEMS] if isinstance(metas, list) else []
+    deduped_metas = _dedupe_metas(metas)
+    limited_metas = deduped_metas[:WIDGET_MAX_ITEMS]
     tmdb_by_idx = enrich_metas_with_tmdb(limited_metas, default_type=default_type)
     count = 0
 
@@ -3854,29 +3885,29 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis"):
             show_watched_eps = max(w_orig, w_es)
             watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
         else:
-            resume_info = get_trakt_resume_info(
+            watched_flag = is_item_watched_in_trakt(
                 cfg,
                 media_id=item_id,
                 imdb_id=imdb_id,
                 tmdb_id=tmdb_id,
+                title=orig_title,
                 is_series=False,
-                duration_sec=duration_sec,
+            ) or is_item_watched_in_trakt(
+                cfg,
+                media_id=item_id,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
+                title=base_title,
+                is_series=False,
             )
-            if not resume_info:
-                watched_flag = is_item_watched_in_trakt(
+            if not watched_flag:
+                resume_info = get_trakt_resume_info(
                     cfg,
                     media_id=item_id,
                     imdb_id=imdb_id,
                     tmdb_id=tmdb_id,
-                    title=orig_title,
                     is_series=False,
-                ) or is_item_watched_in_trakt(
-                    cfg,
-                    media_id=item_id,
-                    imdb_id=imdb_id,
-                    tmdb_id=tmdb_id,
-                    title=base_title,
-                    is_series=False,
+                    duration_sec=duration_sec,
                 )
 
         li = xbmcgui.ListItem(label=base_title)
@@ -3984,7 +4015,7 @@ def list_catalog_items(cfg, params):
         li_filter = xbmcgui.ListItem(label=filter_label)
         xbmcplugin.addDirectoryItem(HANDLE, filter_url, li_filter, isFolder=True)
 
-    metas = payload.get("metas") if isinstance(payload.get("metas"), list) else []
+    metas = _dedupe_metas(payload.get("metas") if isinstance(payload.get("metas"), list) else [])
     if sort_recent and metas:
         tmdb_tmp = enrich_metas_with_tmdb(metas, default_type=media_type)
         ordered_pairs = sorted(
