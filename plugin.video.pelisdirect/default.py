@@ -33,6 +33,7 @@ WIDGET_MAX_ITEMS = 25
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
+TRAKT_SEEK_JUMP_THRESHOLD = 0.03
 TRAKT_AUTO_CHECK_SECONDS = 1800
 TRAKT_FULL_SYNC_SECONDS = 86400
 TRAKT_PAGE_LIMIT = 250
@@ -594,8 +595,74 @@ def _fetch_single_show_progress_remote(cfg, lookup_id):
     }
 
 
+def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, episodes_set, prev_playback=None):
+    merged_pb = dict(pb_map or {})
+    prev_pb = prev_playback if isinstance(prev_playback, dict) else {}
+
+    hist_movies = trakt_request(
+        "GET",
+        "/users/me/history/movies",
+        cfg,
+        params={"page": "1", "limit": "25"},
+        auth_required=True,
+        notify_missing=False,
+        timeout_sec=4.0,
+    )
+    if isinstance(hist_movies, list):
+        for entry in hist_movies:
+            if not isinstance(entry, dict):
+                continue
+            m = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
+            ids = m.get("ids") if isinstance(m.get("ids"), dict) else {}
+            imdb = str(ids.get("imdb") or "").strip()
+            tmdb = str(ids.get("tmdb") or "").strip()
+            if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
+                continue
+            for k in ([imdb] if imdb else []) + ([f"tmdb:{tmdb}"] if tmdb else []):
+                if k and k not in merged_pb and isinstance(prev_pb.get(k), dict):
+                    pct_p = float(prev_pb[k].get("progress") or 0.0)
+                    if 0.5 <= pct_p < 90.0:
+                        merged_pb[k] = dict(prev_pb[k])
+
+    hist_shows = trakt_request(
+        "GET",
+        "/users/me/history/shows",
+        cfg,
+        params={"page": "1", "limit": "25"},
+        auth_required=True,
+        notify_missing=False,
+        timeout_sec=4.0,
+    )
+    if isinstance(hist_shows, list):
+        for entry in hist_shows:
+            if not isinstance(entry, dict):
+                continue
+            sh = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+            ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
+            ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
+            imdb = str(ids.get("imdb") or "").strip()
+            tmdb = str(ids.get("tmdb") or "").strip()
+            sn = parse_int_safe(ep.get("season"), default=0)
+            en = parse_int_safe(ep.get("number"), default=0)
+            if sn <= 0 or en <= 0:
+                continue
+            cand_keys = ([f"{imdb}:{sn}:{en}"] if imdb else []) + ([f"tmdb:{tmdb}:{sn}:{en}"] if tmdb else [])
+            if any(ck in episodes_set for ck in cand_keys):
+                continue
+            for k in cand_keys:
+                if k and k not in merged_pb and isinstance(prev_pb.get(k), dict):
+                    pct_p = float(prev_pb[k].get("progress") or 0.0)
+                    if 0.5 <= pct_p < 90.0:
+                        merged_pb[k] = dict(prev_pb[k])
+
+    return merged_pb
+
+
 def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
     t_start = time.time()
+    prev_db = _load_trakt_db_disk(force_reload=True)
+    prev_playback = prev_db.get("playback") if isinstance(prev_db.get("playback"), dict) else {}
+
     progress = None
     if show_progress:
         try:
@@ -749,6 +816,15 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                     pb_map[imdb] = rec
                 if tmdb:
                     pb_map[f"tmdb:{tmdb}"] = rec
+
+    pb_map = _merge_history_fallback_into_playback(
+        cfg,
+        pb_map=pb_map,
+        movie_imdb=movie_imdb,
+        movie_tmdb=movie_tmdb,
+        episodes_set=episodes_set,
+        prev_playback=prev_playback,
+    )
 
     movies_cnt = len(movies_data) if isinstance(movies_data, list) else 0
     shows_cnt = len(shows_data) if isinstance(shows_data, list) else 0
@@ -1229,7 +1305,7 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
                     )
                     if res_alt is not None:
                         synced_remote = True
-                        break
+                    break
 
     db = _load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
@@ -1854,7 +1930,7 @@ def monitor_playback_for_trakt(
     clearlogo="",
 ):
     def _worker():
-        xbmc.sleep(2500)
+        xbmc.sleep(1500)
         player = xbmc.Player()
         saw_playback = False
         active_seconds = 0
@@ -1869,7 +1945,7 @@ def monitor_playback_for_trakt(
             if not player.isPlayingVideo():
                 if saw_playback:
                     break
-                xbmc.sleep(500)
+                xbmc.sleep(400)
                 continue
             saw_playback = True
             active_seconds += 1
@@ -1878,19 +1954,20 @@ def monitor_playback_for_trakt(
                 if not seeked_done and total_time > 30.0 and float(resume_start_sec or 0.0) > 5.0:
                     target_seek = min(float(resume_start_sec), max(0.0, total_time - 15.0))
                     if target_seek > 5.0:
-                        xbmc.sleep(800)
+                        xbmc.sleep(600)
                         player.seekTime(target_seek)
                     seeked_done = True
 
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
+                    jumped = abs(ratio - last_progress) >= TRAKT_SEEK_JUMP_THRESHOLD and active_seconds > 2
                     last_progress = ratio
                     if ratio > max_progress:
                         max_progress = ratio
 
                     pct_now = max(1.0, min(99.0, ratio * 100.0))
-                    if not start_sent and active_seconds >= 4:
+                    if not start_sent and active_seconds >= 3:
                         start_sent = True
                         send_trakt_scrobble_action(
                             "start",
@@ -1931,6 +2008,19 @@ def monitor_playback_for_trakt(
                             episode=episode,
                             background=True,
                         )
+                    elif jumped and start_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
+                        send_trakt_scrobble_action(
+                            "pause" if is_paused else "start",
+                            cfg,
+                            progress_pct=pct_now,
+                            media_id=media_id,
+                            media_type=media_type,
+                            title=clean_show_title,
+                            season=season,
+                            episode=episode,
+                            background=True,
+                        )
+                        paused_sent = is_paused
             except Exception:
                 pass
             xbmc.sleep(1000)
