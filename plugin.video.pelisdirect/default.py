@@ -51,6 +51,7 @@ STREAMS_CACHE_PATH = os.path.join(DATA_DIR, "streams_cache.json")
 TRAKT_AUTH_PATH = os.path.join(DATA_DIR, "trakt_auth.json")
 TRAKT_DB_PATH = os.path.join(DATA_DIR, "trakt_db.json")
 TRAKT_SYNC_LOCK_PATH = os.path.join(DATA_DIR, "trakt_sync.lock")
+ROOT_REFRESH_GUARD_PATH = os.path.join(DATA_DIR, "root_refresh.guard")
 KODI_LOG_PATH = os.path.join(xbmcvfs.translatePath("special://logpath/"), "kodi.log")
 
 DEFAULT_CONFIG = {
@@ -145,6 +146,25 @@ def _atomic_write_json(target_path, data):
                 lock_fd.close()
             except Exception:
                 pass
+
+
+def _should_allow_root_refresh(cooldown_sec=60.0):
+    now = time.time()
+    try:
+        if os.path.exists(ROOT_REFRESH_GUARD_PATH):
+            with open(ROOT_REFRESH_GUARD_PATH, "r", encoding="utf-8") as f:
+                last_ts = float((f.read() or "0").strip() or 0.0)
+            if (now - last_ts) < cooldown_sec:
+                return False
+    except Exception:
+        pass
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(ROOT_REFRESH_GUARD_PATH, "w", encoding="utf-8") as f:
+            f.write(str(now))
+    except Exception:
+        pass
+    return True
 
 
 def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
@@ -1690,7 +1710,7 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
         is_series=bool(info.get("is_series")),
         season=season,
         episode=episode,
-        delete_remote=(not mark_watched),
+        delete_remote=True,
     )
 
     if res is not None:
@@ -3168,7 +3188,7 @@ def list_settings_menu(cfg):
     li_refresh = xbmcgui.ListItem(label="Actualizar catálogos (PeLiS y Reborn)")
     if main_logo:
         li_refresh.setArt({"icon": main_logo, "thumb": main_logo})
-    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=True)
+    xbmcplugin.addDirectoryItem(HANDLE, refresh_url, li_refresh, isFolder=False)
 
     xbmcplugin.setContent(HANDLE, "files")
     close_handle(succeeded=True, cache_to_disc=False)
@@ -5383,7 +5403,10 @@ def main():
     elif action == "play":
         play_media(cfg, params)
     else:
-        list_root_catalogs(cfg, force_refresh=(str(params.get("refresh") or "") == "1"))
+        want_refresh = (str(params.get("refresh") or "") == "1")
+        if want_refresh and not _should_allow_root_refresh(cooldown_sec=60.0):
+            want_refresh = False
+        list_root_catalogs(cfg, force_refresh=want_refresh)
 
 
 if __name__ == "__main__":
