@@ -643,7 +643,7 @@ def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, e
             m = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
             ids = m.get("ids") if isinstance(m.get("ids"), dict) else {}
             imdb = str(ids.get("imdb") or "").strip()
-            tmdb = str(ids.get("tmdb") or "").strip()
+            tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
             if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
                 continue
             for k in ([imdb] if imdb else []) + ([f"tmdb:{tmdb}"] if tmdb else []):
@@ -669,7 +669,7 @@ def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, e
             ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
             ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
             imdb = str(ids.get("imdb") or "").strip()
-            tmdb = str(ids.get("tmdb") or "").strip()
+            tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
             sn = parse_int_safe(ep.get("season"), default=0)
             en = parse_int_safe(ep.get("number"), default=0)
             if sn <= 0 or en <= 0:
@@ -718,7 +718,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
             m = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
             ids = m.get("ids") if isinstance(m.get("ids"), dict) else {}
             imdb = str(ids.get("imdb") or "").strip()
-            tmdb = str(ids.get("tmdb") or "").strip()
+            tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
             if imdb:
                 movie_imdb.add(imdb)
             if tmdb:
@@ -736,7 +736,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
             sh = entry.get("show") if isinstance(entry.get("show"), dict) else {}
             ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
             imdb = str(ids.get("imdb") or "").strip()
-            tmdb = str(ids.get("tmdb") or "").strip()
+            tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
             trakt_id = str(ids.get("trakt") or "").strip()
             sh_title = str(sh.get("title") or "").strip()
 
@@ -828,7 +828,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 e_num = int(ep.get("number") or 0)
                 if s_num > 0 and e_num > 0:
                     imdb = str(ids.get("imdb") or "").strip()
-                    tmdb = str(ids.get("tmdb") or "").strip()
+                    tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
                     rec = {"progress": pct, "playback_id": pb_id}
                     if imdb:
                         pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
@@ -838,7 +838,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 movie = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
                 ids = movie.get("ids") if isinstance(movie.get("ids"), dict) else {}
                 imdb = str(ids.get("imdb") or "").strip()
-                tmdb = str(ids.get("tmdb") or "").strip()
+                tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
                 rec = {"progress": pct, "playback_id": pb_id}
                 if imdb:
                     pb_map[imdb] = rec
@@ -1324,7 +1324,7 @@ def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="mov
     return True
 
 
-def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, delete_remote=False):
+def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, delete_remote=False, title=""):
     db = _load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
     clean_mid = clean_val(media_id)
@@ -1360,41 +1360,47 @@ def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is
     _save_trakt_db_disk(db)
 
     if delete_remote:
-        if not pb_ids_to_delete:
-            remote_pb = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False, timeout_sec=4.0)
-            if isinstance(remote_pb, list):
-                for entry in remote_pb:
-                    if not isinstance(entry, dict):
-                        continue
-                    pb_id_val = entry.get("id")
-                    if pb_id_val in (None, ""):
-                        continue
-                    etype = str(entry.get("type") or "movie").strip().lower()
-                    if is_series and etype == "episode":
-                        sh = entry.get("show") if isinstance(entry.get("show"), dict) else {}
-                        ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
-                        ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
-                        if parse_int_safe(ep.get("season"), 0) == s_num and parse_int_safe(ep.get("number"), 0) == e_num:
-                            if (clean_imdb and str(ids.get("imdb") or "") == clean_imdb) or (
-                                clean_tmdb and str(ids.get("tmdb") or "") == clean_tmdb
-                            ):
-                                pb_ids_to_delete.add(str(pb_id_val).strip())
-                    elif (not is_series) and etype != "episode":
-                        mv = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
-                        ids = mv.get("ids") if isinstance(mv.get("ids"), dict) else {}
-                        if (clean_imdb and str(ids.get("imdb") or "") == clean_imdb) or (
-                            clean_tmdb and str(ids.get("tmdb") or "") == clean_tmdb
-                        ):
+        target_title_key = normalize_title_key(title)
+        remote_pb = trakt_request("GET", "/sync/playback", cfg, auth_required=True, notify_missing=False, timeout_sec=5.0)
+        if isinstance(remote_pb, list):
+            for entry in remote_pb:
+                if not isinstance(entry, dict):
+                    continue
+                pb_id_val = entry.get("id")
+                if pb_id_val in (None, ""):
+                    continue
+                etype = str(entry.get("type") or "movie").strip().lower()
+                if is_series and etype == "episode":
+                    sh = entry.get("show") if isinstance(entry.get("show"), dict) else {}
+                    ep = entry.get("episode") if isinstance(entry.get("episode"), dict) else {}
+                    ids = sh.get("ids") if isinstance(sh.get("ids"), dict) else {}
+                    r_imdb = str(ids.get("imdb") or "").strip()
+                    r_tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+                    if parse_int_safe(ep.get("season"), 0) == s_num and parse_int_safe(ep.get("number"), 0) == e_num:
+                        if (clean_imdb and r_imdb == clean_imdb) or (clean_tmdb and r_tmdb == clean_tmdb):
                             pb_ids_to_delete.add(str(pb_id_val).strip())
+                elif (not is_series) and etype != "episode":
+                    mv = entry.get("movie") if isinstance(entry.get("movie"), dict) else {}
+                    ids = mv.get("ids") if isinstance(mv.get("ids"), dict) else {}
+                    r_imdb = str(ids.get("imdb") or "").strip()
+                    r_tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+                    r_title_key = normalize_title_key(mv.get("title") or "")
+                    if (
+                        (clean_imdb and r_imdb == clean_imdb)
+                        or (clean_tmdb and r_tmdb == clean_tmdb)
+                        or (target_title_key and r_title_key and r_title_key == target_title_key)
+                    ):
+                        pb_ids_to_delete.add(str(pb_id_val).strip())
 
-        for pb_id_str in pb_ids_to_delete:
+        diag(f"clear_trakt_playback delete_remote ids={sorted(pb_ids_to_delete)} imdb={clean_imdb} tmdb={clean_tmdb}")
+        for pb_id_str in sorted(pb_ids_to_delete):
             trakt_request_with_headers(
                 "DELETE",
                 f"/sync/playback/{pb_id_str}",
                 cfg,
                 auth_required=True,
                 notify_missing=False,
-                timeout_sec=4.0,
+                timeout_sec=5.0,
             )
 
 
@@ -1415,6 +1421,7 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
         season=info.get("season") or season,
         episode=info.get("episode") or episode,
         delete_remote=True,
+        title=clean_title or title,
     )
     if not silent:
         lbl = clean_title or title or media_id
@@ -1602,7 +1609,7 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
         return
     db = _load_trakt_db_disk()
     imdb = str(ids.get("imdb") or "").strip()
-    tmdb = str(ids.get("tmdb") or "").strip()
+    tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
 
     if not info["is_series"]:
         m_imdb = set(db.get("movie_imdb") or [])
@@ -1679,7 +1686,7 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
 
 def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="movie", title="", season="", episode="", silent=False):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
-    ids, _ = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+    ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
     payload = build_trakt_sync_payload(
         media_id=media_id,
         media_type=media_type,
@@ -1711,6 +1718,7 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
         season=season,
         episode=episode,
         delete_remote=True,
+        title=clean_title or title,
     )
 
     if res is not None:
