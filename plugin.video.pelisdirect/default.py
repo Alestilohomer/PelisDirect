@@ -811,6 +811,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                     pass
 
     pb_map = {}
+    skipped_watched_pb = 0
     if isinstance(pb_data, list):
         for entry in pb_data:
             if not isinstance(entry, dict):
@@ -829,6 +830,10 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 if s_num > 0 and e_num > 0:
                     imdb = str(ids.get("imdb") or "").strip()
                     tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+                    cand_ep = ([f"{imdb}:{s_num}:{e_num}"] if imdb else []) + ([f"tmdb:{tmdb}:{s_num}:{e_num}"] if tmdb else [])
+                    if any(ck in episodes_set for ck in cand_ep):
+                        skipped_watched_pb += 1
+                        continue
                     rec = {"progress": pct, "playback_id": pb_id}
                     if imdb:
                         pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
@@ -839,6 +844,9 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 ids = movie.get("ids") if isinstance(movie.get("ids"), dict) else {}
                 imdb = str(ids.get("imdb") or "").strip()
                 tmdb = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+                if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
+                    skipped_watched_pb += 1
+                    continue
                 rec = {"progress": pct, "playback_id": pb_id}
                 if imdb:
                     pb_map[imdb] = rec
@@ -860,7 +868,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
     total_ms = int((now_ts - t_start) * 1000)
     diag(
         f"sync_trakt_database completado en {total_ms} ms | movies_list={movies_cnt} (imdb={len(movie_imdb)}, tmdb={len(movie_tmdb)}) | "
-        f"shows_list={shows_cnt} | episodes_keys={len(episodes_set)} | playback={len(pb_map)}"
+        f"shows_list={shows_cnt} | episodes_keys={len(episodes_set)} | playback={len(pb_map)} | omitidos_vistos={skipped_watched_pb}"
     )
 
     db_obj = {
