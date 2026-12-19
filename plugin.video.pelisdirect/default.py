@@ -623,6 +623,33 @@ def _fetch_single_show_progress_remote(cfg, lookup_id):
     }
 
 
+def _apply_single_show_progress_to_db(db, keys, p_res):
+    if not isinstance(p_res, dict) or not keys:
+        return
+    sp = dict(db.get("shows_progress") or {})
+    sw = dict(db.get("show_watched") or {})
+    sew = dict(db.get("season_watched") or {})
+    eps_set = set(db.get("episodes") or [])
+
+    for bk in keys:
+        sp[bk] = p_res
+    comp_val = int(p_res.get("completed") or 0)
+    if comp_val > 0:
+        for bk in keys:
+            sw[bk] = max(int(sw.get(bk) or 0), comp_val)
+    for sn_s, cnt_v in (p_res.get("seasons_watched") or {}).items():
+        for bk in keys:
+            sew[f"{bk}:{sn_s}"] = max(int(sew.get(f"{bk}:{sn_s}") or 0), int(cnt_v or 0))
+    for ep_k in (p_res.get("episodes") or []):
+        for bk in keys:
+            eps_set.add(f"{bk}:{ep_k}")
+
+    db["shows_progress"] = sp
+    db["show_watched"] = sw
+    db["season_watched"] = sew
+    db["episodes"] = sorted(eps_set)
+
+
 def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, episodes_set, prev_playback=None):
     merged_pb = dict(pb_map or {})
     prev_pb = prev_playback if isinstance(prev_playback, dict) else {}
@@ -1583,7 +1610,47 @@ def parse_media_identifiers(media_id="", media_type="movie", title="", season=""
     }
 
 
-def build_trakt_sync_payload(media_id="", media_type="movie", title="", season="", episode=""):
+def _get_cached_aired_episodes_for_show(ids, title="", season_filter=0):
+    imdb = str((ids or {}).get("imdb") or "").strip()
+    tmdb = re.sub(r"\D", "", str((ids or {}).get("tmdb") or ""))
+    t_key = normalize_title_key(title)
+    meta_cache = load_series_meta_cache()
+    if not isinstance(meta_cache, dict):
+        return {}
+
+    matched_meta = None
+    for _, entry in meta_cache.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("meta"), dict):
+            continue
+        m = entry["meta"]
+        m_imdb = extract_imdb_id(m)
+        m_tmdb = extract_tmdb_id(m)
+        m_tkey = normalize_title_key(m.get("name") or m.get("title") or "")
+        if (imdb and m_imdb == imdb) or (tmdb and m_tmdb == tmdb) or (t_key and m_tkey and m_tkey == t_key):
+            matched_meta = m
+            break
+
+    if not isinstance(matched_meta, dict):
+        return {}
+
+    by_season = {}
+    for v in (matched_meta.get("videos") if isinstance(matched_meta.get("videos"), list) else []):
+        if not isinstance(v, dict):
+            continue
+        sn = parse_int_safe(v.get("season"), default=0)
+        en = parse_int_safe(v.get("episode"), default=0)
+        if sn <= 0 or en <= 0:
+            continue
+        if season_filter > 0 and sn != season_filter:
+            continue
+        rel_d = str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip()
+        if not is_aired_date(rel_d, require_valid_date=False):
+            continue
+        by_season.setdefault(sn, set()).add(en)
+    return by_season
+
+
+def build_trakt_sync_payload(media_id="", media_type="movie", title="", season="", episode="", aired_by_season=None):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
     ids = info["ids"]
     if not ids:
@@ -1599,9 +1666,25 @@ def build_trakt_sync_payload(media_id="", media_type="movie", title="", season="
                 "episodes": [{"number": info["episode"]}],
             }]
         elif info["season"] > 0:
-            show_obj["seasons"] = [{
-                "number": info["season"],
-            }]
+            ep_nums = sorted((aired_by_season or {}).get(info["season"]) or set())
+            if ep_nums:
+                show_obj["seasons"] = [{
+                    "number": info["season"],
+                    "episodes": [{"number": en} for en in ep_nums],
+                }]
+            else:
+                show_obj["seasons"] = [{"number": info["season"]}]
+        elif isinstance(aired_by_season, dict) and aired_by_season:
+            seasons_payload = []
+            for sn in sorted(aired_by_season.keys()):
+                ep_nums = sorted(aired_by_season[sn])
+                if ep_nums:
+                    seasons_payload.append({
+                        "number": sn,
+                        "episodes": [{"number": en} for en in ep_nums],
+                    })
+            if seasons_payload:
+                show_obj["seasons"] = seasons_payload
         return {"shows": [show_obj]}
 
     movie_obj = {"ids": ids}
@@ -1610,7 +1693,7 @@ def build_trakt_sync_payload(media_id="", media_type="movie", title="", season="
     return {"movies": [movie_obj]}
 
 
-def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie", title="", season="", episode=""):
+def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie", title="", season="", episode="", aired_by_season=None):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
     ids = info["ids"]
     if not ids:
@@ -1670,18 +1753,70 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
                 if tot_show_eps > 0:
                     sw[k] = max(int(sw.get(k) or 0), tot_show_eps)
         elif s_num > 0:
+            ep_nums = sorted((aired_by_season or {}).get(s_num) or set())
             for k in keys:
+                rec = dict(sp.get(k) or {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": []})
+                p_eps = set(rec.get("episodes") or [])
+                for en in ep_nums:
+                    ek = f"{k}:{s_num}:{en}"
+                    if mark_watched:
+                        eps_set.add(ek)
+                        p_eps.add(f"{s_num}:{en}")
+                    else:
+                        eps_set.discard(ek)
+                        p_eps.discard(f"{s_num}:{en}")
+                s_sw = dict(rec.get("seasons_watched") or {})
                 if mark_watched:
-                    sew[f"{k}:{s_num}"] = max(int(sew.get(f"{k}:{s_num}") or 0), 1)
-                    sw[k] = max(int(sw.get(k) or 0), 1)
+                    cnt = len(ep_nums) if ep_nums else max(int(sew.get(f"{k}:{s_num}") or 0), 1)
+                    sew[f"{k}:{s_num}"] = cnt
+                    s_sw[str(s_num)] = cnt
                 else:
                     sew.pop(f"{k}:{s_num}", None)
-        else:
-            for k in keys:
-                if mark_watched:
-                    sw[k] = max(int(sw.get(k) or 0), 1)
-                else:
+                    s_sw.pop(str(s_num), None)
+                rec["seasons_watched"] = s_sw
+                rec["episodes"] = sorted(p_eps)
+                rec["completed"] = len(p_eps)
+                sp[k] = rec
+                tot_show_eps = _count_episodes_from_sets_for_show(eps_set, [k], season=0)
+                if tot_show_eps > 0:
+                    sw[k] = tot_show_eps
+                elif not mark_watched:
                     sw.pop(k, None)
+        else:
+            if isinstance(aired_by_season, dict) and aired_by_season:
+                for k in keys:
+                    rec = dict(sp.get(k) or {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": []})
+                    p_eps = set(rec.get("episodes") or [])
+                    s_sw = dict(rec.get("seasons_watched") or {}) if mark_watched else {}
+                    for sn, ep_nums in aired_by_season.items():
+                        for en in ep_nums:
+                            ek = f"{k}:{sn}:{en}"
+                            if mark_watched:
+                                eps_set.add(ek)
+                                p_eps.add(f"{sn}:{en}")
+                            else:
+                                eps_set.discard(ek)
+                                p_eps.discard(f"{sn}:{en}")
+                        if mark_watched and ep_nums:
+                            sew[f"{k}:{sn}"] = len(ep_nums)
+                            s_sw[str(sn)] = len(ep_nums)
+                        else:
+                            sew.pop(f"{k}:{sn}", None)
+                    rec["seasons_watched"] = s_sw
+                    rec["episodes"] = sorted(p_eps) if mark_watched else []
+                    rec["completed"] = len(rec["episodes"]) if mark_watched else 0
+                    sp[k] = rec
+                    if mark_watched:
+                        sw[k] = max(int(sw.get(k) or 0), len(rec["episodes"]))
+                    else:
+                        sw.pop(k, None)
+            else:
+                for k in keys:
+                    if mark_watched:
+                        sw[k] = max(int(sw.get(k) or 0), 1)
+                    else:
+                        sw.pop(k, None)
+                        sp.pop(k, None)
 
         db["episodes"] = sorted(eps_set)
         db["show_watched"] = sw
@@ -1695,12 +1830,17 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
 def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="movie", title="", season="", episode="", silent=False):
     info = parse_media_identifiers(media_id=media_id, media_type=media_type, title=title, season=season, episode=episode)
     ids, clean_title = _resolve_ids_for_trakt(info, media_id=media_id, title=title)
+    aired_by_season = None
+    if info["is_series"] and info["episode"] <= 0:
+        aired_by_season = _get_cached_aired_episodes_for_show(ids, title=clean_title or title, season_filter=info["season"])
+
     payload = build_trakt_sync_payload(
         media_id=media_id,
         media_type=media_type,
         title=title,
         season=season,
         episode=episode,
+        aired_by_season=aired_by_season,
     )
     if not payload:
         if not silent:
@@ -1716,6 +1856,7 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
         title=title,
         season=season,
         episode=episode,
+        aired_by_season=aired_by_season,
     )
     clear_trakt_playback_if_present(
         cfg,
@@ -1728,6 +1869,22 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
         delete_remote=True,
         title=clean_title or title,
     )
+
+    if res is not None and info["is_series"] and info["episode"] <= 0:
+        lookup_id = str(ids.get("imdb") or "").strip() or (f"tmdb:{ids['tmdb']}" if ids.get("tmdb") else "") or str(ids.get("trakt") or "")
+        if lookup_id:
+            p_res = _fetch_single_show_progress_remote(cfg, lookup_id)
+            if isinstance(p_res, dict):
+                db_ref = _load_trakt_db_disk(force_reload=True)
+                keys_ref = _build_show_lookup_keys(
+                    media_id=media_id,
+                    imdb_id=str(ids.get("imdb") or ""),
+                    tmdb_id=str(ids.get("tmdb") or ""),
+                    title=clean_title or title,
+                )
+                _apply_single_show_progress_to_db(db_ref, keys_ref, p_res)
+                _save_trakt_db_disk(db_ref)
+                diag(f"Refresco progreso serie {lookup_id}: completed={p_res.get('completed')} aired={p_res.get('aired')}")
 
     if res is not None:
         if not silent:
@@ -3057,6 +3214,20 @@ def apply_meta_artwork_and_info(
 
 
 def add_trakt_context_menu(list_item, media_id="", media_type="movie", title="", season="", episode=""):
+    s_num = parse_int_safe(season, default=0)
+    e_num = parse_int_safe(episode, default=0)
+    is_series = str(media_type or "").strip().lower() in ("series", "tv", "show", "season", "episode")
+
+    if is_series and s_num <= 0 and e_num <= 0:
+        lbl_watch = "Marcar serie como vista en Trakt"
+        lbl_unwatch = "Quitar serie de vistos en Trakt"
+    elif is_series and s_num > 0 and e_num <= 0:
+        lbl_watch = "Marcar temporada como vista en Trakt"
+        lbl_unwatch = "Quitar temporada de vistos en Trakt"
+    else:
+        lbl_watch = "Marcar como visto en Trakt"
+        lbl_unwatch = "Quitar visto en Trakt"
+
     common = {
         "media_id": media_id,
         "media_type": media_type,
@@ -3068,8 +3239,8 @@ def add_trakt_context_menu(list_item, media_id="", media_type="movie", title="",
     url_unwatched = build_plugin_url({"action": "trakt_set_watched", **common, "watched": "0"})
     url_reset_prog = build_plugin_url({"action": "trakt_reset_progress", **common})
     list_item.addContextMenuItems([
-        ("Marcar como visto en Trakt", f"RunPlugin({url_watched})"),
-        ("Quitar visto en Trakt", f"RunPlugin({url_unwatched})"),
+        (lbl_watch, f"RunPlugin({url_watched})"),
+        (lbl_unwatch, f"RunPlugin({url_unwatched})"),
         ("Restablecer progreso en Trakt", f"RunPlugin({url_reset_prog})"),
     ])
 
