@@ -2422,6 +2422,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     is_fresh = bool(entry) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL
     has_full = (
         "title_es" in entry
+        and "overview" in entry
         and "clearlogo" in entry
         and "poster" in entry
         and "background" in entry
@@ -2434,6 +2435,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     if is_fresh and has_full:
         return {
             "title_es": str(entry.get("title_es") or "").strip(),
+            "overview": str(entry.get("overview") or "").strip(),
             "clearlogo": str(entry.get("clearlogo") or "").strip(),
             "poster": str(entry.get("poster") or "").strip(),
             "background": str(entry.get("background") or "").strip(),
@@ -2445,6 +2447,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
         }, resolved_from_imdb
 
     title_es = str(entry.get("title_es") or "").strip()
+    overview_es = str(entry.get("overview") or "").strip()
     logo_url = str(entry.get("clearlogo") or "").strip()
     poster_url = str(entry.get("poster") or "").strip()
     bg_url = str(entry.get("background") or "").strip()
@@ -2473,6 +2476,10 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
                 raw_es_title = str(d_json.get("title") or d_json.get("name") or "").strip()
             if raw_es_title:
                 title_es = raw_es_title
+
+            raw_overview = sanitize_plot_text(d_json.get("overview") or "")
+            if raw_overview:
+                overview_es = raw_overview
 
             p_path = str(d_json.get("poster_path") or "").strip()
             b_path = str(d_json.get("backdrop_path") or "").strip()
@@ -2552,6 +2559,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
 
     result = {
         "title_es": title_es,
+        "overview": overview_es,
         "clearlogo": logo_url,
         "poster": poster_url,
         "background": bg_url,
@@ -2584,6 +2592,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
     to_fetch = []
     cache = load_artwork_cache()
     now = time.time()
+    cache_hits = 0
 
     for idx, meta in enumerate(metas):
         if not isinstance(meta, dict):
@@ -2607,9 +2616,17 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
             cache_key = f"{ep_type}:{tmdb_id}"
             entry = cache.get(cache_key)
             if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL:
-                if "title_es" in entry and "rating" in entry and "runtime_sec" in entry and "poster" in entry and "genres" in entry:
+                if (
+                    "title_es" in entry
+                    and "overview" in entry
+                    and "rating" in entry
+                    and "runtime_sec" in entry
+                    and "poster" in entry
+                    and "genres" in entry
+                ):
                     enriched_by_idx[idx] = {
                         "title_es": str(entry.get("title_es") or "").strip(),
+                        "overview": str(entry.get("overview") or "").strip(),
                         "clearlogo": str(entry.get("clearlogo") or "").strip(),
                         "poster": str(entry.get("poster") or "").strip(),
                         "background": str(entry.get("background") or "").strip(),
@@ -2619,6 +2636,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
                         "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
                         "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
                     }
+                    cache_hits += 1
                     continue
 
         to_fetch.append((idx, tmdb_id, is_series, imdb_id))
@@ -2643,6 +2661,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
         if cache_dirty:
             save_artwork_cache(cache)
 
+    diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)}")
     return enriched_by_idx
 
 
@@ -2949,7 +2968,12 @@ def apply_meta_artwork_and_info(
     t_info = tmdb_info if isinstance(tmdb_info, dict) else {}
 
     title = str(t_info.get("title_es") or meta_obj.get("name") or meta_obj.get("title") or "").strip()
-    plot = sanitize_plot_text(meta_obj.get("description") or meta_obj.get("overview") or "")
+    plot = sanitize_plot_text(
+        meta_obj.get("description")
+        or meta_obj.get("overview")
+        or t_info.get("overview")
+        or ""
+    )
 
     year_val = int(t_info.get("year") or 0) or extract_year_value(meta_obj)
     rating_val = float(t_info.get("rating") or 0.0) or extract_rating_value(meta_obj)
@@ -3444,9 +3468,10 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
             return (lookup_k, is_s), {}, dirty
         return (lookup_k, is_s), {
             "title_es": info.get("title_es") or "",
+            "overview": info.get("overview") or "",
             "poster": info.get("poster") or "",
             "background": info.get("background") or "",
-            "description": "",
+            "description": info.get("overview") or "",
             "year": str(info.get("year") or "") if info.get("year") else "",
             "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "",
             "rating": str(info.get("rating") or "") if info.get("rating") else "",
@@ -3635,6 +3660,7 @@ def list_trakt_progress(cfg):
         lk = tmdb_num or imdb_val
         t_sum = summaries.get((lk, True), {}) if lk else {}
         es_title = str(t_sum.get("title_es") or "").strip() or title
+        overview_es = str(t_sum.get("overview") or t_sum.get("description") or "").strip()
         metas.append({
             "id": sid,
             "type": "series",
@@ -3644,7 +3670,8 @@ def list_trakt_progress(cfg):
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
             "background": t_sum.get("background") or "",
-            "description": t_sum.get("description") or "",
+            "description": overview_es,
+            "overview": overview_es,
             "releaseInfo": year or t_sum.get("year") or "",
             "runtime": t_sum.get("runtime") or "",
             "imdbRating": t_sum.get("rating") or "",
@@ -3708,6 +3735,7 @@ def list_trakt_watchlist(cfg, params):
         lk = tmdb_num or imdb_val
         t_sum = summaries.get((lk, is_series), {}) if lk else {}
         es_title = str(t_sum.get("title_es") or "").strip() or title
+        overview_es = str(t_sum.get("overview") or t_sum.get("description") or "").strip()
         metas.append({
             "id": mid,
             "type": "series" if is_series else "movie",
@@ -3717,7 +3745,8 @@ def list_trakt_watchlist(cfg, params):
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
             "background": t_sum.get("background") or "",
-            "description": t_sum.get("description") or "",
+            "description": overview_es,
+            "overview": overview_es,
             "releaseInfo": year or t_sum.get("year") or "",
             "runtime": t_sum.get("runtime") or "",
             "imdbRating": t_sum.get("rating") or "",
@@ -3849,6 +3878,7 @@ def list_trakt_user_lists(cfg, params):
         lk = tmdb_num or imdb_val
         t_sum = summaries.get((lk, is_ser), {}) if lk else {}
         es_title = str(t_sum.get("title_es") or "").strip() or title
+        overview_es = str(t_sum.get("overview") or t_sum.get("description") or "").strip()
         metas.append({
             "id": mid,
             "type": "series" if is_ser else "movie",
@@ -3858,7 +3888,8 @@ def list_trakt_user_lists(cfg, params):
             "imdb_id": imdb_val,
             "poster": t_sum.get("poster") or "",
             "background": t_sum.get("background") or "",
-            "description": t_sum.get("description") or "",
+            "description": overview_es,
+            "overview": overview_es,
             "releaseInfo": year or t_sum.get("year") or "",
             "runtime": t_sum.get("runtime") or "",
             "imdbRating": t_sum.get("rating") or "",
