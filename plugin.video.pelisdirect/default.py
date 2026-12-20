@@ -30,6 +30,9 @@ SERIES_META_CACHE_TTL = 86400
 STREAM_FOUND_TTL = 86400 * 15
 STREAM_EMPTY_TTL = 1800
 WIDGET_MAX_ITEMS = 25
+PROVIDER_COOLDOWN_SHORT_SEC = 1200       # 20 min (intentos 1-3)
+PROVIDER_COOLDOWN_LONG_SEC = 3600        # 1 hora (a partir del 3.er intento fallido)
+PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS = 3
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
@@ -45,6 +48,7 @@ TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
 DATA_DIR = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}/")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 MANIFEST_CACHE_PATH = os.path.join(DATA_DIR, "manifest_cache.json")
+PROVIDER_HEALTH_PATH = os.path.join(DATA_DIR, "provider_health.json")
 ARTWORK_CACHE_PATH = os.path.join(DATA_DIR, "artwork_cache.json")
 SERIES_META_CACHE_PATH = os.path.join(DATA_DIR, "series_meta_cache.json")
 STREAMS_CACHE_PATH = os.path.join(DATA_DIR, "streams_cache.json")
@@ -81,6 +85,8 @@ _STREAMS_CACHE_MEM = None
 _STREAMS_CACHE_LOCK = threading.Lock()
 _TRAKT_DB_MEM = None
 _TRAKT_SHOW_PROG_LOCK = threading.Lock()
+_PROVIDER_HEALTH_MEM = None
+_PROVIDER_HEALTH_LOCK = threading.Lock()
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -146,6 +152,111 @@ def _atomic_write_json(target_path, data):
                 lock_fd.close()
             except Exception:
                 pass
+
+
+def load_provider_health(force_reload=False):
+    global _PROVIDER_HEALTH_MEM
+    with _PROVIDER_HEALTH_LOCK:
+        if not force_reload and isinstance(_PROVIDER_HEALTH_MEM, dict):
+            return _PROVIDER_HEALTH_MEM
+        if os.path.exists(PROVIDER_HEALTH_PATH):
+            try:
+                with open(PROVIDER_HEALTH_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _PROVIDER_HEALTH_MEM = data
+                    return _PROVIDER_HEALTH_MEM
+            except Exception as exc:
+                log(f"Error leyendo provider_health.json: {exc}", xbmc.LOGWARNING)
+        _PROVIDER_HEALTH_MEM = {}
+        return _PROVIDER_HEALTH_MEM
+
+
+def save_provider_health(health_dict):
+    global _PROVIDER_HEALTH_MEM
+    with _PROVIDER_HEALTH_LOCK:
+        clean = health_dict if isinstance(health_dict, dict) else {}
+        _PROVIDER_HEALTH_MEM = clean
+        _atomic_write_json(PROVIDER_HEALTH_PATH, clean)
+
+
+def is_provider_in_cooldown(source_key, ignore_cooldown=False):
+    if ignore_cooldown:
+        return False, 0
+    key = str(source_key or "pelis").strip().lower()
+    health = load_provider_health(force_reload=True)
+    entry = health.get(key) if isinstance(health.get(key), dict) else {}
+    until_ts = float(entry.get("cooldown_until") or 0.0)
+    now = time.time()
+    if until_ts > now:
+        rem = int(until_ts - now)
+        return True, rem
+    return False, 0
+
+
+def record_provider_success(source_key):
+    key = str(source_key or "pelis").strip().lower()
+    health = dict(load_provider_health(force_reload=True))
+    if key in health:
+        prev = health.get(key) if isinstance(health.get(key), dict) else {}
+        if int(prev.get("failed_attempts") or 0) > 0 or float(prev.get("cooldown_until") or 0.0) > 0.0:
+            diag(f"Proveedor '{key}' recuperado; se limpia cooldown previo.")
+        health.pop(key, None)
+        save_provider_health(health)
+
+
+def record_provider_failure(source_key, reason=""):
+    key = str(source_key or "pelis").strip().lower()
+    health = dict(load_provider_health(force_reload=True))
+    entry = dict(health.get(key) if isinstance(health.get(key), dict) else {})
+    attempts = int(entry.get("failed_attempts") or 0) + 1
+    now = time.time()
+
+    if attempts >= PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS:
+        cooldown_sec = PROVIDER_COOLDOWN_LONG_SEC
+    else:
+        cooldown_sec = PROVIDER_COOLDOWN_SHORT_SEC
+
+    entry["failed_attempts"] = attempts
+    entry["last_error"] = str(reason or "")[:200]
+    entry["last_fail_ts"] = now
+    entry["cooldown_sec"] = cooldown_sec
+    entry["cooldown_until"] = now + cooldown_sec
+    health[key] = entry
+    save_provider_health(health)
+
+    mins = int(round(cooldown_sec / 60.0))
+    diag(
+        f"Proveedor '{key}' fallo #{attempts} ({reason}) -> cooldown de {mins} min "
+        f"({'modo 1h' if cooldown_sec >= PROVIDER_COOLDOWN_LONG_SEC else 'modo 20m'})"
+    )
+    return attempts, cooldown_sec
+
+
+def _http_get_with_provider_health(url, source_key, timeout=TIMEOUT, ignore_cooldown=False):
+    in_cd, rem_sec = is_provider_in_cooldown(source_key, ignore_cooldown=ignore_cooldown)
+    if in_cd:
+        diag(f"Saltando petición a '{source_key}' por cooldown activo ({rem_sec}s restantes): {url}")
+        return None, True
+
+    try:
+        resp = requests.get(url, timeout=timeout)
+        status = int(resp.status_code or 0)
+        if status in (403, 429) or status >= 500:
+            reason = f"HTTP {status}"
+            record_provider_failure(source_key, reason=reason)
+            resp.raise_for_status()
+        resp.raise_for_status()
+        record_provider_success(source_key)
+        return resp, False
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else 0
+        if status not in (403, 429) and status < 500:
+            record_provider_failure(source_key, reason=f"HTTP {status}")
+        raise
+    except Exception as exc:
+        record_provider_failure(source_key, reason=str(exc))
+        raise
 
 
 def _should_allow_root_refresh(cooldown_sec=60.0):
@@ -1988,21 +2099,23 @@ def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="
     reborn_url = cfg.get("reborn_manifest_url") or ""
     endpoints = []
     if manifest_url:
-        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P"))
+        endpoints.append((build_stream_url(manifest_url, media_type, media_id), "PeLiS", "P", "pelis"))
     if reborn_url:
         reborn_id = direct_media_id if str(direct_media_id).startswith("reborn:") else media_id
         if media_type == "series" and season and episode and reborn_id.count(":") < 2:
             reborn_id = f"{reborn_id}:{int(season)}:{int(episode)}"
-        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn", "R"))
+        endpoints.append((build_stream_url(reborn_url, media_type, reborn_id), "Reborn", "R", "reborn"))
 
     raw_streams = []
     if len(endpoints) == 1:
-        raw_streams = fetch_streams_from_endpoint(endpoints[0][0], endpoints[0][1], provider_code=endpoints[0][2])
+        raw_streams = fetch_streams_from_endpoint(
+            endpoints[0][0], endpoints[0][1], provider_code=endpoints[0][2], source_key=endpoints[0][3]
+        )
     elif len(endpoints) > 1:
         with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
             futures = [
-                pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl, ep_code)
-                for ep_url, ep_lbl, ep_code in endpoints
+                pool.submit(fetch_streams_from_endpoint, ep_url, ep_lbl, ep_code, ep_key)
+                for ep_url, ep_lbl, ep_code, ep_key in endpoints
             ]
             for fut in as_completed(futures):
                 try:
@@ -2373,6 +2486,7 @@ def clear_manifest_cache():
             os.remove(MANIFEST_CACHE_PATH)
     except Exception:
         pass
+    save_provider_health({})
 
 
 def load_series_meta_cache():
@@ -2905,8 +3019,16 @@ def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
         return entry["manifest"], True
 
     try:
-        resp = requests.get(clean_url, timeout=TIMEOUT)
-        resp.raise_for_status()
+        resp, skipped_cd = _http_get_with_provider_health(
+            clean_url,
+            source_key=cache_key,
+            timeout=TIMEOUT,
+            ignore_cooldown=force_refresh,
+        )
+        if skipped_cd:
+            if isinstance(entry.get("manifest"), dict):
+                return entry["manifest"], False
+            return {}, False
         manifest_data = resp.json()
         if isinstance(manifest_data, dict):
             store[cache_key] = {
@@ -2958,6 +3080,22 @@ def get_catalog_extra_info(cat_def):
                 default_genre = genre_options[0]
 
     return genre_options, default_genre, supports_skip
+
+
+def find_search_catalog_id(manifest, section):
+    catalogs = manifest.get("catalogs") if isinstance(manifest.get("catalogs"), list) else []
+    for cat in catalogs:
+        if not isinstance(cat, dict):
+            continue
+        if normalize_section_type(cat.get("type")) != section:
+            continue
+        extras = cat.get("extra") if isinstance(cat.get("extra"), list) else []
+        for ex in extras:
+            if isinstance(ex, dict) and str(ex.get("name") or "").strip() == "search":
+                cid = str(cat.get("id") or "").strip()
+                if cid:
+                    return cid
+    return ""
 
 
 def build_catalog_url(manifest_url, media_type, catalog_id, extra_args=None):
@@ -3685,14 +3823,16 @@ def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_stor
     ep_id = f"{clean_base}:{season_num}:{ep_num}"
     endpoints = []
     if cfg.get("manifest_url") and clean_base.startswith(("tt", "tmdb:")):
-        endpoints.append(build_stream_url(cfg["manifest_url"], "series", ep_id))
+        endpoints.append((build_stream_url(cfg["manifest_url"], "series", ep_id), "pelis"))
     if cfg.get("reborn_manifest_url"):
-        endpoints.append(build_stream_url(cfg["reborn_manifest_url"], "series", ep_id))
+        endpoints.append((build_stream_url(cfg["reborn_manifest_url"], "series", ep_id), "reborn"))
 
     has_any = False
-    for ep_url in endpoints:
+    for ep_url, s_key in endpoints:
         try:
-            r = requests.get(ep_url, timeout=timeout_sec)
+            r, skipped_cd = _http_get_with_provider_health(ep_url, source_key=s_key, timeout=timeout_sec)
+            if skipped_cd or r is None:
+                continue
             if r.ok:
                 js = r.json()
                 st = js.get("streams") if isinstance(js, dict) and isinstance(js.get("streams"), list) else []
@@ -4242,8 +4382,10 @@ def list_catalog_items(cfg, params):
     log(f"Consultando catálogo ({source}): {cat_url}")
 
     try:
-        resp = requests.get(cat_url, timeout=TIMEOUT)
-        resp.raise_for_status()
+        resp, skipped_cd = _http_get_with_provider_health(cat_url, source_key=source, timeout=TIMEOUT)
+        if skipped_cd or resp is None:
+            close_handle(succeeded=False)
+            return
         payload = resp.json()
     except Exception as exc:
         log(f"Error consultando catálogo '{cat_url}': {exc}", xbmc.LOGERROR)
@@ -4298,6 +4440,36 @@ def list_catalog_items(cfg, params):
     close_handle(succeeded=True, cache_to_disc=False)
 
 
+def _search_single_provider(source_key, manifest_url, section, query):
+    if not manifest_url:
+        return []
+    in_cd, rem = is_provider_in_cooldown(source_key)
+    if in_cd:
+        diag(f"Búsqueda omitida en '{source_key}' por cooldown ({rem}s restantes).")
+        return []
+
+    manifest, _ = fetch_manifest(manifest_url, cache_key=source_key)
+    cat_id = find_search_catalog_id(manifest, section)
+    if not cat_id:
+        if source_key == "reborn":
+            cat_id = "reborn-series" if section == "series" else "reborn-movies"
+        else:
+            cat_id = "search"
+
+    search_endpoint = build_catalog_url(manifest_url, section, cat_id, extra_args={"search": query})
+    log(f"Buscando en {source_key} ({section}): {search_endpoint}")
+    try:
+        resp, skipped_cd = _http_get_with_provider_health(search_endpoint, source_key=source_key, timeout=TIMEOUT)
+        if skipped_cd or resp is None:
+            return []
+        data = resp.json()
+        metas = data.get("metas") if isinstance(data, dict) and isinstance(data.get("metas"), list) else []
+        return [m for m in metas if isinstance(m, dict)]
+    except Exception as exc:
+        log(f"Error buscando en {source_key} ({section}): {exc}", xbmc.LOGWARNING)
+        return []
+
+
 def search_catalogs(cfg, params):
     if HANDLE < 0:
         return
@@ -4313,61 +4485,37 @@ def search_catalogs(cfg, params):
             return
         query = entered.strip()
 
-    reborn_url = cfg.get("reborn_manifest_url")
-    combined_metas = []
+    targets = []
+    if cfg.get("reborn_manifest_url"):
+        targets.append(("reborn", cfg["reborn_manifest_url"]))
+    if cfg.get("manifest_url"):
+        targets.append(("pelis", cfg["manifest_url"]))
 
-    if reborn_url:
-        s_id = "reborn-series" if is_series else "reborn-movies"
-        search_endpoint = build_catalog_url(reborn_url, section, s_id, extra_args={"search": query})
-        log(f"Buscando en Reborn ({section}): {search_endpoint}")
-        try:
-            resp = requests.get(search_endpoint, timeout=TIMEOUT)
-            if resp.ok:
-                data = resp.json()
-                metas = data.get("metas") if isinstance(data.get("metas"), list) else []
-                combined_metas.extend(metas)
-        except Exception as exc:
-            log(f"Error buscando en Reborn ({section}): {exc}", xbmc.LOGWARNING)
-
-    if combined_metas:
-        render_metas_directory(cfg, combined_metas, default_type=section, source="reborn")
-        xbmcplugin.setContent(HANDLE, "tvshows" if is_series else "movies")
-        close_handle(succeeded=True, cache_to_disc=False)
+    if not targets:
+        notify(ADDON_NAME, "No hay proveedores configurados", xbmcgui.NOTIFICATION_WARNING)
+        close_handle(succeeded=False)
         return
 
-    tmdb_ep = "tv" if is_series else "movie"
-    try:
-        resp = requests.get(
-            f"https://api.themoviedb.org/3/search/{tmdb_ep}",
-            params={"api_key": TMDB_PUBLIC_API_KEY, "query": query, "language": "es-ES"},
-            timeout=10,
-        )
-        if resp.ok:
-            for item in resp.json().get("results") or []:
-                tid = item.get("id")
-                title = item.get("title") or item.get("name") or ""
-                poster_path = item.get("poster_path") or ""
-                bg_path = item.get("backdrop_path") or ""
-                date_str = item.get("release_date") or item.get("first_air_date") or ""
-                combined_metas.append({
-                    "id": f"tmdb:{tid}",
-                    "type": section,
-                    "name": title,
-                    "poster": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "",
-                    "background": f"https://image.tmdb.org/t/p/w1280{bg_path}" if bg_path else "",
-                    "description": item.get("overview") or "",
-                    "releaseInfo": date_str[:4],
-                    "imdbRating": str(item.get("vote_average") or ""),
-                })
-    except Exception as exc:
-        log(f"Error en búsqueda TMDb '{query}': {exc}", xbmc.LOGWARNING)
+    combined_metas = []
+    if len(targets) == 1:
+        s_key, s_url = targets[0]
+        combined_metas = _search_single_provider(s_key, s_url, section, query)
+    else:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            futs = [pool.submit(_search_single_provider, s_key, s_url, section, query) for s_key, s_url in targets]
+            for fut in as_completed(futs):
+                try:
+                    combined_metas.extend(fut.result() or [])
+                except Exception:
+                    pass
 
     if not combined_metas:
         notify(ADDON_NAME, f"Sin resultados para '{query}'", xbmcgui.NOTIFICATION_INFO)
         close_handle(succeeded=False)
         return
 
-    render_metas_directory(cfg, combined_metas, default_type=section, source="pelis")
+    primary_source = "reborn" if cfg.get("reborn_manifest_url") else "pelis"
+    render_metas_directory(cfg, combined_metas, default_type=section, source=primary_source)
     xbmcplugin.setContent(HANDLE, "tvshows" if is_series else "movies")
     close_handle(succeeded=True, cache_to_disc=False)
 
@@ -4514,8 +4662,8 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
         for cid in candidate_ids:
             for t in types_to_try:
                 u = build_meta_url(cfg["reborn_manifest_url"], t, cid)
-                if u not in urls_to_try:
-                    urls_to_try.append(u)
+                if (u, "reborn") not in urls_to_try:
+                    urls_to_try.append((u, "reborn"))
 
     if cfg.get("manifest_url"):
         for cid in candidate_ids:
@@ -4523,25 +4671,26 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
                 continue
             for t in types_to_try:
                 u = build_meta_url(cfg["manifest_url"], t, cid)
-                if u not in urls_to_try:
-                    urls_to_try.append(u)
+                if (u, "pelis") not in urls_to_try:
+                    urls_to_try.append((u, "pelis"))
 
     if source != "reborn" and cfg.get("reborn_manifest_url"):
         for cid in candidate_ids:
             for t in types_to_try:
                 u = build_meta_url(cfg["reborn_manifest_url"], t, cid)
-                if u not in urls_to_try:
-                    urls_to_try.append(u)
+                if (u, "reborn") not in urls_to_try:
+                    urls_to_try.append((u, "reborn"))
 
     fallback_meta = {}
     best_provider_meta = {}
     best_count = 0
 
-    for meta_url in urls_to_try:
+    for meta_url, s_key in urls_to_try:
         log(f"Consultando meta de serie: {meta_url}")
         try:
-            resp = requests.get(meta_url, timeout=6.0)
-            resp.raise_for_status()
+            resp, skipped_cd = _http_get_with_provider_health(meta_url, source_key=s_key, timeout=6.0)
+            if skipped_cd or resp is None:
+                continue
             data = resp.json()
             if isinstance(data, dict) and isinstance(data.get("meta"), dict):
                 meta_obj = data["meta"]
@@ -5028,8 +5177,8 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
     if clean_id.startswith("reborn:") and cfg.get("reborn_manifest_url"):
         try:
             u = build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id)
-            resp = requests.get(u, timeout=10)
-            if resp.ok:
+            resp, skipped_cd = _http_get_with_provider_health(u, source_key="reborn", timeout=10)
+            if not skipped_cd and resp is not None and resp.ok:
                 meta_obj = resp.json().get("meta") if isinstance(resp.json(), dict) else {}
                 bridged = extract_pelis_compatible_id(meta_obj, fallback_id="")
                 if bridged.startswith(("tt", "tmdb:")):
@@ -5364,11 +5513,13 @@ def resolve_stream_target(stream_obj, apikey, resolve_enabled):
     return direct_url
 
 
-def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code=""):
+def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", source_key=""):
+    s_key = (source_key or provider_label or "pelis").strip().lower()
     log(f"Consultando stream endpoint de {provider_label}: {endpoint_url}")
     try:
-        resp = requests.get(endpoint_url, timeout=TIMEOUT)
-        resp.raise_for_status()
+        resp, skipped_cd = _http_get_with_provider_health(endpoint_url, source_key=s_key, timeout=TIMEOUT)
+        if skipped_cd or resp is None:
+            return []
         payload = resp.json()
         streams = payload.get("streams") if isinstance(payload, dict) and isinstance(payload.get("streams"), list) else []
         tagged = []
@@ -5397,8 +5548,6 @@ def play_media(cfg, params):
         abort_resolved_play_silently(poster=poster, background=background, clearlogo=clearlogo)
         return
 
-    manifest_url = cfg["manifest_url"]
-    reborn_url = cfg["reborn_manifest_url"]
     apikey = cfg["ad_apikey"]
     resolve_enabled = cfg["resolve_unrestricted"]
 
