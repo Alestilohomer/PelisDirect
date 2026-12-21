@@ -319,11 +319,12 @@ def format_seconds_hhmmss(seconds_val):
     return f"{hrs:02d}:{mins:02d}:{rem_s:02d}"
 
 
-def build_art_dict(poster="", background="", clearlogo="", thumb=""):
+def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""):
     art = {}
     p = str(poster or "").strip()
     bg = str(background or "").strip()
     lg = str(clearlogo or "").strip()
+    ca = str(clearart or "").strip()
     th = str(thumb or p or bg).strip()
     if p:
         art["poster"] = p
@@ -336,6 +337,8 @@ def build_art_dict(poster="", background="", clearlogo="", thumb=""):
     if lg:
         art["clearlogo"] = lg
         art["logo"] = lg
+    if ca:
+        art["clearart"] = ca
     return art
 
 
@@ -1048,12 +1051,15 @@ def _resolve_ids_for_trakt(info, media_id="", title=""):
 
 
 def _build_scrobble_payload(info, ids, clean_title, pct):
+    clean_ids = {k: v for k, v in (ids or {}).items() if k in ("imdb", "tmdb", "trakt") and v}
+    if not clean_ids:
+        return None
     if info["is_series"]:
         if info["season"] <= 0 or info["episode"] <= 0:
             return None
-        show_obj = {"ids": ids, **({"title": clean_title} if clean_title else {})}
+        show_obj = {"ids": clean_ids}
         return {"show": show_obj, "episode": {"season": info["season"], "number": info["episode"]}, "progress": pct}
-    return {"movie": {"ids": ids, **({"title": clean_title} if clean_title else {})}, "progress": pct}
+    return {"movie": {"ids": clean_ids}, "progress": pct}
 
 
 def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", media_type="movie", title="", season="", episode="", background=True):
@@ -2537,6 +2543,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis", lim
         poster_url = str(t_info.get("poster") or meta.get("poster") or "").strip()
         bg_url = str(t_info.get("background") or meta.get("background") or meta.get("fanart") or "").strip()
         clearlogo_url = str(t_info.get("clearlogo") or "").strip()
+        year_val = int(t_info.get("year") or 0) or extract_year_value(meta)
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
         tmdb_id, imdb_id = extract_tmdb_id(meta), extract_imdb_id(meta)
         duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta)
@@ -2560,7 +2567,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis", lim
         else:
             add_trakt_context_menu(li, extract_pelis_compatible_id(meta, item_id), "movie", base_title)
             li.setProperty("IsPlayable", "true")
-            xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "play", "source": source, "meta_type": item_type, "media_type": "movie", "media_id": item_id, "title": base_title, "duration_sec": str(duration_sec) if duration_sec > 0 else "", "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=False)
+            xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "play", "source": source, "meta_type": item_type, "media_type": "movie", "media_id": item_id, "title": base_title, "year": str(year_val) if year_val > 0 else "", "duration_sec": str(duration_sec) if duration_sec > 0 else "", "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=False)
         count += 1
     return count
 
@@ -3121,8 +3128,49 @@ def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", 
         return []
 
 
+def _hydrate_playback_artwork_and_meta(cfg, media_id, is_series, title, year_str, dur_str, poster, background, clearlogo):
+    dur_sec = int(dur_str) if str(dur_str or "").isdigit() else 0
+    year_val = parse_int_safe(year_str, 0)
+    parts = clean_val(media_id).split(":")
+    base = ":".join(parts[:2]) if parts and parts[0] in ("tmdb", "trakt") and len(parts) >= 2 else (parts[0] if parts else "")
+    imdb_id = base if base.startswith("tt") else ""
+    tmdb_id = base.split(":", 1)[1] if base.startswith("tmdb:") else ""
+
+    cache = load_artwork_cache()
+    now = time.time()
+    cache_key = f"{'tv' if is_series else 'movie'}:{tmdb_id}" if tmdb_id else ""
+    entry = cache.get(cache_key) if (cache_key and isinstance(cache.get(cache_key), dict)) else {}
+    has_cached = bool(entry) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL
+
+    if has_cached:
+        poster = poster or str(entry.get("poster") or "").strip()
+        background = background or str(entry.get("background") or "").strip()
+        clearlogo = clearlogo or str(entry.get("clearlogo") or "").strip()
+        if dur_sec <= 0:
+            dur_sec = int(entry.get("runtime_sec") or 0)
+        if year_val <= 0:
+            year_val = int(entry.get("year") or 0)
+        title = title or str(entry.get("title_es") or "").strip()
+    elif tmdb_id or imdb_id:
+        t_meta, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=is_series, imdb_id=imdb_id)
+        if dirty:
+            save_artwork_cache(load_artwork_cache())
+        if isinstance(t_meta, dict) and t_meta:
+            poster = poster or str(t_meta.get("poster") or "").strip()
+            background = background or str(t_meta.get("background") or "").strip()
+            clearlogo = clearlogo or str(t_meta.get("clearlogo") or "").strip()
+            if dur_sec <= 0:
+                dur_sec = int(t_meta.get("runtime_sec") or 0)
+            if year_val <= 0:
+                year_val = int(t_meta.get("year") or 0)
+            title = title or str(t_meta.get("title_es") or "").strip()
+
+    return title, year_val, dur_sec, poster, background, clearlogo, imdb_id, tmdb_id
+
+
 def play_media(cfg, params):
     poster, background, clearlogo = clean_val(params.get("poster")), clean_val(params.get("background")), clean_val(params.get("clearlogo"))
+    year_param = clean_val(params.get("year"))
     source = clean_val(params.get("source")).lower() or "pelis"
     if not cfg["manifest_url"] and not cfg["reborn_manifest_url"]:
         cfg = configure_dialog(True)
@@ -3134,7 +3182,7 @@ def play_media(cfg, params):
     meta_type = clean_val(params.get("meta_type")).lower() or direct_media_type
     title, series_title = clean_val(params.get("title")), clean_val(params.get("series_title"))
     season, episode = clean_val(params.get("season")), clean_val(params.get("episode"))
-    known_duration_sec = int(clean_val(params.get("duration_sec"))) if clean_val(params.get("duration_sec")).isdigit() else 0
+    dur_param = clean_val(params.get("duration_sec"))
     if direct_media_id:
         media_id = bridge_foreign_id_to_pelis(cfg, direct_media_id, meta_type, series_title or title)
         media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if media_id.count(":") >= 3 else "movie")
@@ -3156,6 +3204,12 @@ def play_media(cfg, params):
         return
     if media_type == "series" and season and episode and media_id.count(":") < 2 and media_id.startswith(("tt", "tmdb:")):
         media_id = f"{media_id}:{int(season)}:{int(episode)}"
+
+    title, year_val, known_duration_sec, poster, background, clearlogo, imdb_id, tmdb_id = _hydrate_playback_artwork_and_meta(
+        cfg, media_id, is_series=(media_type == "series"), title=title, year_str=year_param,
+        dur_str=dur_param, poster=poster, background=background, clearlogo=clearlogo,
+    )
+
     resume_start_sec = 0.0
     if get_trakt_access_token(cfg, False):
         res_info = get_trakt_resume_info(cfg, media_id, is_series=(media_type == "series"), season=season, episode=episode, duration_sec=known_duration_sec)
@@ -3184,7 +3238,16 @@ def play_media(cfg, params):
     item = xbmcgui.ListItem(label=title or "PelisDirect", path=final_url)
     item.setPath(final_url)
     item.setProperty("IsPlayable", "true")
-    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+    info_tag = item.getVideoInfoTag()
+    if title:
+        info_tag.setTitle(title)
+    if year_val > 0:
+        info_tag.setYear(year_val)
+    info_tag.setMediaType("episode" if media_type == "series" else "movie")
+    uids = {k: v for k, v in (("tmdb", tmdb_id), ("imdb", imdb_id)) if v}
+    if uids:
+        info_tag.setUniqueIDs(uids, "tmdb" if tmdb_id else "imdb")
+    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=poster or background)
     if art:
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
