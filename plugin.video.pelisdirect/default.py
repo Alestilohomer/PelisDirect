@@ -37,7 +37,7 @@ PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS = 3
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
-TRAKT_SEEK_JUMP_THRESHOLD = 0.015
+TRAKT_SEEK_JUMP_SECONDS = 8.0
 TRAKT_AUTO_CHECK_SECONDS = 1800
 TRAKT_FULL_SYNC_SECONDS = 86400
 TRAKT_PAGE_LIMIT = 250
@@ -295,17 +295,15 @@ def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
         if not xbmc.getCondVisibility("Window.IsVisible(videoosd) | Window.IsVisible(fullscreenvideo)"):
             try:
                 xbmc.executebuiltin("Container.Refresh")
-            except Exception:
-                pass
+                diag("Widgets refresh: Container.Refresh")
+            except Exception as exc:
+                diag(f"Widgets refresh error Container.Refresh: {exc}")
             for cid in (301, 9500, 993100):
                 try:
                     xbmc.executebuiltin(f"Control.Message({cid},refresh,0,home)")
                 except Exception:
                     pass
-            try:
-                xbmc.executebuiltin("XBMC.RunScript(plugin.video.themoviedb.helper,reload_widgets=true)")
-            except Exception:
-                pass
+            diag("Widgets refresh: Control.Message en 301, 9500, 993100")
 
     if delay_ms > 0:
         threading.Thread(target=_do_refresh, daemon=True).start()
@@ -1185,7 +1183,7 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
         bool(info.get("is_series")), info.get("season") or season, info.get("episode") or episode,
         True, clean_title or title,
     )
-    invalidate_state_caches_and_refresh(delay_ms=0)
+    invalidate_state_caches_and_refresh(delay_ms=600)
     if not silent:
         notify(ADDON_NAME, f"Progreso restablecido: {clean_title or title or media_id}", xbmcgui.NOTIFICATION_INFO)
     return True
@@ -1564,15 +1562,23 @@ def _sync_player_listitem_art(poster="", background="", clearlogo="", clearart="
             art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=poster or background, clearart=clearart)
             if not art:
                 return
-            item = player.getPlayingItem()
-            if item is not None:
-                item.setArt(art)
-                try:
-                    player.updateInfoTag(item)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+            get_item = getattr(player, "getPlayingItem", None)
+            upd_tag = getattr(player, "updateInfoTag", None)
+            if not callable(get_item):
+                diag("OSD sync: player.getPlayingItem no disponible en esta build")
+                return
+            item = get_item()
+            if item is None:
+                diag("OSD sync: getPlayingItem devolvió None")
+                return
+            item.setArt(art)
+            if callable(upd_tag):
+                upd_tag(item)
+                diag(f"OSD sync: updateInfoTag aplicado ({list(art.keys())})")
+            else:
+                diag("OSD sync: updateInfoTag no disponible")
+        except Exception as exc:
+            diag(f"OSD sync error: {exc}")
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -1585,7 +1591,7 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
         player = xbmc.Player()
         saw_playback, active_seconds, start_sent, paused_sent, seek_cooldown = False, 0, False, False, 0
         seeked_done = float(resume_start_sec or 0.0) <= 5.0
-        last_progress, max_progress = None, 0.0
+        last_progress, max_progress, last_curr_time = None, 0.0, None
         clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip() or title
         for _ in range(14400):
             if not player.isPlayingVideo():
@@ -1607,16 +1613,23 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
-                    jumped = False if seek_cooldown > 0 else (abs((ratio - last_progress) - (1.0 / total_time)) >= TRAKT_SEEK_JUMP_THRESHOLD if last_progress is not None else False)
+                    jumped = False
                     if seek_cooldown > 0:
                         seek_cooldown -= 1
+                    elif last_curr_time is not None:
+                        jumped = abs(curr_time - last_curr_time) >= TRAKT_SEEK_JUMP_SECONDS
+                    last_curr_time = curr_time
                     last_progress, max_progress = ratio, max(max_progress, ratio)
                     pct_now = max(1.0, min(99.0, ratio * 100.0))
                     if not start_sent and active_seconds >= 3:
                         start_sent = True
                         send_trakt_scrobble_action("start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
                     is_paused = bool(xbmc.getCondVisibility("Player.Paused"))
-                    if (is_paused and start_sent and not paused_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD) or ((not is_paused) and paused_sent) or (jumped and start_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD):
+                    if jumped and start_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
+                        paused_sent = is_paused
+                        diag(f"Seek detectado ({curr_time:.1f}s) -> reenviando scrobble/{'pause' if is_paused else 'start'} ({pct_now:.1f}%)")
+                        send_trakt_scrobble_action("pause" if is_paused else "start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
+                    elif (is_paused and start_sent and not paused_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD) or ((not is_paused) and paused_sent):
                         paused_sent = is_paused
                         send_trakt_scrobble_action("pause" if is_paused else "start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
             except Exception:
