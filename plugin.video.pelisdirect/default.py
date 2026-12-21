@@ -298,12 +298,6 @@ def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
                 diag("Widgets refresh: Container.Refresh")
             except Exception as exc:
                 diag(f"Widgets refresh error Container.Refresh: {exc}")
-            for cid in (301, 9500, 993100):
-                try:
-                    xbmc.executebuiltin(f"Control.Message({cid},refresh,0,home)")
-                except Exception:
-                    pass
-            diag("Widgets refresh: Control.Message en 301, 9500, 993100")
 
     if delay_ms > 0:
         threading.Thread(target=_do_refresh, daemon=True).start()
@@ -1183,7 +1177,6 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
         bool(info.get("is_series")), info.get("season") or season, info.get("episode") or episode,
         True, clean_title or title,
     )
-    invalidate_state_caches_and_refresh(delay_ms=600)
     if not silent:
         notify(ADDON_NAME, f"Progreso restablecido: {clean_title or title or media_id}", xbmcgui.NOTIFICATION_INFO)
     return True
@@ -1548,44 +1541,7 @@ def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="se
     xbmc.Player().play(final_url, item)
 
 
-def _sync_player_listitem_art(poster="", background="", clearlogo="", clearart=""):
-    def _worker():
-        player = xbmc.Player()
-        for _ in range(12):
-            if player.isPlayingVideo():
-                break
-            xbmc.sleep(300)
-        if not player.isPlayingVideo():
-            return
-        xbmc.sleep(800)
-        try:
-            art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=poster or background, clearart=clearart)
-            if not art:
-                return
-            get_item = getattr(player, "getPlayingItem", None)
-            upd_tag = getattr(player, "updateInfoTag", None)
-            if not callable(get_item):
-                diag("OSD sync: player.getPlayingItem no disponible en esta build")
-                return
-            item = get_item()
-            if item is None:
-                diag("OSD sync: getPlayingItem devolvió None")
-                return
-            item.setArt(art)
-            if callable(upd_tag):
-                upd_tag(item)
-                diag(f"OSD sync: updateInfoTag aplicado ({list(art.keys())})")
-            else:
-                diag("OSD sync: updateInfoTag no disponible")
-        except Exception as exc:
-            diag(f"OSD sync error: {exc}")
-
-    threading.Thread(target=_worker, daemon=True).start()
-
-
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0, source="pelis", meta_type="series", series_title="", poster="", background="", clearlogo="", clearart=""):
-    _sync_player_listitem_art(poster=poster, background=background, clearlogo=clearlogo, clearart=clearart)
-
     def _worker():
         xbmc.sleep(1500)
         player = xbmc.Player()
@@ -3388,11 +3344,11 @@ def main():
         list_trakt_user_lists(cfg, params)
     elif action == "trakt_set_watched":
         if send_trakt_watched_state(cfg, str(params.get("watched") or "1") == "1", clean_val(params.get("media_id")), clean_val(params.get("media_type")), clean_val(params.get("title")), clean_val(params.get("season")), clean_val(params.get("episode")), False):
-            invalidate_state_caches_and_refresh(delay_ms=200)
+            invalidate_state_caches_and_refresh(delay_ms=300)
         close_handle(succeeded=False)
     elif action == "trakt_reset_progress":
         if reset_trakt_progress_state(cfg, clean_val(params.get("media_id")), clean_val(params.get("media_type")), clean_val(params.get("title")), clean_val(params.get("season")), clean_val(params.get("episode")), False):
-            invalidate_state_caches_and_refresh(delay_ms=200)
+            invalidate_state_caches_and_refresh(delay_ms=400)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
