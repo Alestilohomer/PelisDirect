@@ -99,8 +99,13 @@ def diag(msg):
 
 
 def notify(title, message, icon=xbmcgui.NOTIFICATION_INFO):
+    safe_icon = icon if icon in (
+        xbmcgui.NOTIFICATION_INFO,
+        xbmcgui.NOTIFICATION_WARNING,
+        xbmcgui.NOTIFICATION_ERROR,
+    ) else xbmcgui.NOTIFICATION_INFO
     try:
-        xbmcgui.Dialog().notification(title, message, icon)
+        xbmcgui.Dialog().notification(title, message, safe_icon)
     except Exception:
         pass
 
@@ -2645,7 +2650,7 @@ def list_catalog_items(cfg, params):
         payload = resp.json()
     except Exception as exc:
         log(f"Error consultando catálogo '{cat_url}': {exc}", xbmc.LOGERROR)
-        notify(ADDON_NAME, "Error al cargar el catálogo", xbmc.NOTIFICATION_ERROR)
+        notify(ADDON_NAME, "Error al cargar el catálogo", xbmcgui.NOTIFICATION_ERROR)
         close_handle(succeeded=False)
         return
     if cfg.get("show_filter_in_catalogs") and len(genre_options) > 1:
