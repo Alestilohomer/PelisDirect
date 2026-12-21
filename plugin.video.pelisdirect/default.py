@@ -37,7 +37,6 @@ PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS = 3
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
-TRAKT_SEEK_JUMP_SECONDS = 8.0
 TRAKT_AUTO_CHECK_SECONDS = 1800
 TRAKT_FULL_SYNC_SECONDS = 86400
 TRAKT_PAGE_LIMIT = 250
@@ -285,36 +284,10 @@ def _should_allow_root_refresh(cooldown_sec=60.0):
     return True
 
 
-def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
-    def _do_refresh():
-        if delay_ms > 0:
-            xbmc.sleep(int(delay_ms))
-        try:
-            win = xbmcgui.Window(10000)
-            ts = str(int(time.time() * 1000))
-            win.setProperty("Widgets.Reload", ts)
-            win.setProperty("TMDbHelper.Widgets.Reload", ts)
-            win.setProperty("PelisDirect.Widgets.Reload", ts)
-        except Exception:
-            pass
-        if not xbmc.getCondVisibility("Window.IsVisible(videoosd) | Window.IsVisible(fullscreenvideo)"):
-            try:
-                xbmc.executebuiltin("Container.Refresh")
-                diag("Widgets refresh: Container.Refresh")
-            except Exception as exc:
-                diag(f"Widgets refresh error Container.Refresh: {exc}")
-
-    if delay_ms > 0:
-        threading.Thread(target=_do_refresh, daemon=True).start()
-    else:
-        _do_refresh()
-
-
-def invalidate_state_caches_and_refresh(delay_ms=0):
+def invalidate_trakt_memory_cache():
     global _TRAKT_DB_MEM
     with _TRAKT_SHOW_PROG_LOCK:
         _TRAKT_DB_MEM = None
-    trigger_kodi_widgets_refresh(delay_ms=delay_ms, reload_skin=False)
 
 
 def format_seconds_hhmmss(seconds_val):
@@ -330,7 +303,7 @@ def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""
     p = str(poster or "").strip()
     bg = str(background or "").strip()
     lg = str(clearlogo or "").strip()
-    ca = str(clearart or "").strip()
+    ca = str(clearart or lg).strip()
     th = str(thumb or p or bg).strip()
     if p:
         art["poster"] = p
@@ -609,7 +582,52 @@ def _empty_trakt_db():
     }
 
 
-def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
+def _resolve_cached_imdb_tmdb_aliases(imdb_id="", tmdb_id="", title=""):
+    aliases = set()
+    clean_imdb = str(imdb_id or "").strip()
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    t_key = normalize_title_key(title)
+
+    art_cache = load_artwork_cache()
+    if isinstance(art_cache, dict):
+        if clean_imdb:
+            mc = art_cache.get(f"imdb2tmdb:{clean_imdb}")
+            if isinstance(mc, dict):
+                tid = re.sub(r"\D", "", str(mc.get("tmdb_id") or ""))
+                if tid:
+                    aliases.add(f"tmdb:{tid}")
+                    clean_tmdb = clean_tmdb or tid
+        if clean_tmdb:
+            entry = art_cache.get(f"tv:{clean_tmdb}")
+            if isinstance(entry, dict):
+                iid = str(entry.get("imdb_id") or "").strip()
+                if iid.startswith("tt"):
+                    aliases.add(iid)
+                etitle = normalize_title_key(entry.get("title_es") or "")
+                if etitle:
+                    aliases.add(f"title:{etitle}")
+
+    meta_cache = load_series_meta_cache()
+    if isinstance(meta_cache, dict):
+        for entry in meta_cache.values():
+            if not isinstance(entry, dict) or not isinstance(entry.get("meta"), dict):
+                continue
+            m = entry["meta"]
+            m_imdb = extract_imdb_id(m)
+            m_tmdb = extract_tmdb_id(m)
+            m_title = normalize_title_key(m.get("name") or m.get("title") or "")
+            if (clean_imdb and m_imdb == clean_imdb) or (clean_tmdb and m_tmdb == clean_tmdb) or (t_key and m_title == t_key):
+                if m_imdb:
+                    aliases.add(m_imdb)
+                if m_tmdb:
+                    aliases.add(f"tmdb:{m_tmdb}")
+                if m_title:
+                    aliases.add(f"title:{m_title}")
+
+    return aliases
+
+
+def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title="", include_aliases=True):
     keys = []
     clean_mid, clean_imdb = clean_val(media_id), clean_val(imdb_id)
     clean_tmdb, clean_trakt = re.sub(r"\D", "", str(tmdb_id or "")), ""
@@ -619,15 +637,23 @@ def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
         clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
     elif clean_mid.startswith("trakt:"):
         clean_trakt = re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
-    if clean_imdb:
-        keys.append(clean_imdb)
-    if clean_tmdb:
-        keys.append(f"tmdb:{clean_tmdb}")
-    if clean_trakt:
-        keys.append(f"trakt:{clean_trakt}")
-    t_key = normalize_title_key(title)
-    if t_key:
-        keys.append(f"title:{t_key}")
+    elif clean_mid.isdigit():
+        clean_trakt = clean_trakt or clean_mid
+
+    for k in (
+        clean_imdb,
+        f"tmdb:{clean_tmdb}" if clean_tmdb else "",
+        f"trakt:{clean_trakt}" if clean_trakt else "",
+        clean_trakt,
+        f"title:{normalize_title_key(title)}" if normalize_title_key(title) else "",
+    ):
+        if k and k not in keys:
+            keys.append(k)
+
+    if include_aliases:
+        for ak in _resolve_cached_imdb_tmdb_aliases(clean_imdb, clean_tmdb, title):
+            if ak and ak not in keys:
+                keys.append(ak)
     return keys
 
 
@@ -777,7 +803,13 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         ids = sh.get("ids") or {}
         imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
         trakt_id, sh_title = str(ids.get("trakt") or "").strip(), str(sh.get("title") or "").strip()
-        base_keys = _build_show_lookup_keys(imdb, tmdb, f"trakt:{trakt_id}" if trakt_id else "", sh_title)
+        base_keys = _build_show_lookup_keys(
+            f"trakt:{trakt_id}" if trakt_id else "",
+            imdb,
+            tmdb,
+            sh_title,
+            include_aliases=True,
+        )
         total_watched_regular = 0
         for s in (entry.get("seasons") if isinstance(entry.get("seasons"), list) else []):
             if not isinstance(s, dict):
@@ -929,17 +961,28 @@ def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", ti
     ensure_trakt_db_fresh(cfg, False, False, False)
     db = _load_trakt_db_disk()
     sp = db.get("shows_progress") or {}
-    for k in _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title):
+    for k in _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title, include_aliases=True):
         if isinstance(sp.get(k), dict):
             rec = sp[k]
-            return {"completed": int(rec.get("completed") or 0), "aired": int(rec.get("aired") or 0), "seasons_watched": {parse_int_safe(sk, 0): int(sv or 0) for sk, sv in (rec.get("seasons_watched") or {}).items() if parse_int_safe(sk, 0) > 0}, "episodes": set(rec.get("episodes") or [])}
+            return {
+                "completed": int(rec.get("completed") or 0),
+                "aired": int(rec.get("aired") or 0),
+                "seasons_watched": {parse_int_safe(sk, 0): int(sv or 0) for sk, sv in (rec.get("seasons_watched") or {}).items() if parse_int_safe(sk, 0) > 0},
+                "episodes": set(rec.get("episodes") or []),
+            }
     return {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": set()}
 
 
 def get_trakt_watched_sets(cfg):
     ensure_trakt_db_fresh(cfg, False, False, False)
     db = _load_trakt_db_disk()
-    return {"movie_imdb": set(db.get("movie_imdb") or []), "movie_tmdb": set(db.get("movie_tmdb") or []), "show_watched": db.get("show_watched") or {}, "season_watched": db.get("season_watched") or {}, "episodes": set(db.get("episodes") or [])}
+    return {
+        "movie_imdb": set(db.get("movie_imdb") or []),
+        "movie_tmdb": set(db.get("movie_tmdb") or []),
+        "show_watched": db.get("show_watched") or {},
+        "season_watched": db.get("season_watched") or {},
+        "episodes": set(db.get("episodes") or []),
+    }
 
 
 def _count_episodes_from_sets_for_show(episodes_set, keys, season=0):
@@ -956,7 +999,7 @@ def _count_episodes_from_sets_for_show(episodes_set, keys, season=0):
 
 def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
     watched = get_trakt_watched_sets(cfg)
-    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
+    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title, include_aliases=True)
     best_w = max([int(watched["show_watched"].get(k) or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, 0)])
     if best_w > 0:
         return best_w
@@ -969,7 +1012,7 @@ def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="",
     if s_num <= 0:
         return 0
     watched = get_trakt_watched_sets(cfg)
-    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
+    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title, include_aliases=True)
     best_cnt = max([int(watched["season_watched"].get(f"{k}:{s_num}") or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, s_num)])
     if best_cnt > 0:
         return best_cnt
@@ -988,7 +1031,7 @@ def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="",
     if not is_series:
         return bool((clean_imdb and clean_imdb in watched["movie_imdb"]) or (clean_tmdb and clean_tmdb in watched["movie_tmdb"]))
     s_num, e_num = int(season or 0), int(episode or 0)
-    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
+    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title, include_aliases=True)
     if s_num > 0 and e_num > 0:
         return any(f"{k}:{s_num}:{e_num}" in watched["episodes"] for k in keys) or (f"{s_num}:{e_num}" in (_get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title).get("episodes") or set()))
     tot = int(total_episodes or 0)
@@ -1008,6 +1051,11 @@ def _has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id="")
     elif clean_mid.startswith("tmdb:"):
         clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
     prefixes = ([f"{clean_imdb}:"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:"] if clean_tmdb else [])
+    for ak in _resolve_cached_imdb_tmdb_aliases(clean_imdb, clean_tmdb, ""):
+        if ak.startswith(("tt", "tmdb:")):
+            p = f"{ak}:"
+            if p not in prefixes:
+                prefixes.append(p)
     return bool(prefixes) and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items())
 
 
@@ -1019,7 +1067,14 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
         clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
     elif clean_mid.startswith("tmdb:"):
         clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
-    keys = (([f"{clean_imdb}:{int(season)}:{int(episode)}"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:{int(season)}:{int(episode)}"] if clean_tmdb else [])) if (is_series and int(season or 0) > 0 and int(episode or 0) > 0) else (([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else []))
+    id_bases = ([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else [])
+    for ak in _resolve_cached_imdb_tmdb_aliases(clean_imdb, clean_tmdb, ""):
+        if ak.startswith(("tt", "tmdb:")) and ak not in id_bases:
+            id_bases.append(ak)
+    if is_series and int(season or 0) > 0 and int(episode or 0) > 0:
+        keys = [f"{b}:{int(season)}:{int(episode)}" for b in id_bases]
+    else:
+        keys = list(id_bases)
     stale_keys, matched = [], None
     for k in keys:
         rec = pb_map.get(k)
@@ -1069,7 +1124,7 @@ def _build_scrobble_payload(info, ids, clean_title, pct):
 
 def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", media_type="movie", title="", season="", episode="", background=True):
     act = str(action_name or "").strip().lower()
-    if act not in ("start", "pause", "stop"):
+    if act not in ("start", "stop"):
         return False
 
     def _run():
@@ -1117,22 +1172,19 @@ def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is
     elif clean_mid.startswith("tmdb:"):
         clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
     s_num, e_num = parse_int_safe(season, 0), parse_int_safe(episode, 0)
+    id_bases = ([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else [])
+    for ak in _resolve_cached_imdb_tmdb_aliases(clean_imdb, clean_tmdb, title):
+        if ak.startswith(("tt", "tmdb:")) and ak not in id_bases:
+            id_bases.append(ak)
     if is_series and s_num > 0 and e_num > 0:
-        candidate_keys = (
-            ([f"{clean_imdb}:{s_num}:{e_num}"] if clean_imdb else [])
-            + ([f"tmdb:{clean_tmdb}:{s_num}:{e_num}"] if clean_tmdb else [])
-        )
+        candidate_keys = [f"{b}:{s_num}:{e_num}" for b in id_bases]
     else:
-        candidate_keys = (
-            ([clean_imdb] if clean_imdb else [])
-            + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else [])
-            + ([clean_mid] if clean_mid else [])
-        )
+        candidate_keys = list(id_bases) + ([clean_mid] if clean_mid else [])
 
     pb_ids_to_delete = set()
     for ck in list(pb.keys()):
         ck_s = str(ck)
-        if ck_s in candidate_keys or (not is_series and ((clean_imdb and ck_s.startswith(f"{clean_imdb}:")) or (clean_tmdb and ck_s.startswith(f"tmdb:{clean_tmdb}:")))):
+        if ck_s in candidate_keys or (not is_series and any(ck_s.startswith(f"{b}:") for b in id_bases)):
             rec = pb.pop(ck, None)
             if isinstance(rec, dict) and rec.get("playback_id") not in (None, ""):
                 pb_ids_to_delete.add(str(rec["playback_id"]).strip())
@@ -1182,6 +1234,7 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
         bool(info.get("is_series")), info.get("season") or season, info.get("episode") or episode,
         True, clean_title or title,
     )
+    invalidate_trakt_memory_cache()
     if not silent:
         notify(ADDON_NAME, f"Progreso restablecido: {clean_title or title or media_id}", xbmcgui.NOTIFICATION_INFO)
     return True
@@ -1230,7 +1283,7 @@ def authorize_trakt_dialog(cfg):
         pass
     if authorized:
         if sync_trakt_database(cfg, True, True)[0]:
-            invalidate_state_caches_and_refresh(delay_ms=300)
+            invalidate_trakt_memory_cache()
     else:
         notify(ADDON_NAME, "Autorización de Trakt cancelada o caducada", xbmcgui.NOTIFICATION_WARNING)
 
@@ -1312,7 +1365,7 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
                 s_set.add(val) if mark_watched else s_set.discard(val)
         db["movie_imdb"], db["movie_tmdb"], db["movies_count"] = sorted(m_imdb), sorted(m_tmdb), max(len(m_imdb), len(m_tmdb))
     else:
-        keys = _build_show_lookup_keys(media_id, imdb, tmdb, title)
+        keys = _build_show_lookup_keys(media_id, imdb, tmdb, title, include_aliases=True)
         s_num, e_num = int(info["season"] or 0), int(info["episode"] or 0)
         eps_set, sw, sew, sp = set(db.get("episodes") or []), dict(db.get("show_watched") or {}), dict(db.get("season_watched") or {}), dict(db.get("shows_progress") or {})
         if s_num > 0 and e_num > 0:
@@ -1416,7 +1469,7 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
             p_res = _fetch_single_show_progress_remote(cfg, lookup_id)
             if isinstance(p_res, dict):
                 db_ref = _load_trakt_db_disk(force_reload=True)
-                _apply_single_show_progress_to_db(db_ref, _build_show_lookup_keys(media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), clean_title or title), p_res)
+                _apply_single_show_progress_to_db(db_ref, _build_show_lookup_keys(media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), clean_title or title, include_aliases=True), p_res)
                 _save_trakt_db_disk(db_ref)
     if res is not None or not mark_watched:
         if not silent:
@@ -1523,7 +1576,7 @@ def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="se
         xbmc.sleep(50)
     raw_streams, bridged_id = prefetch_holder.get("raw_streams") or [], prefetch_holder.get("bridged_id") or next_media_id
     if not raw_streams and prefetch_done.is_set():
-        xbmc.executebuiltin(f"RunPlugin({build_plugin_url({'action': 'play', 'source': source or 'pelis', 'meta_type': meta_type or 'series', 'media_type': 'series', 'media_id': next_media_id, 'title': full_next_title, 'series_title': clean_s_title, 'season': next_s, 'episode': next_e, 'duration_sec': str(dur_sec) if dur_sec > 0 else '', 'poster': poster, 'background': background, 'clearlogo': clearlogo})})")
+        xbmc.executebuiltin(f"RunPlugin({build_plugin_url({'action': 'play', 'source': source or 'pelis', 'meta_type': meta_type or 'series', 'media_type': 'series', 'media_id': next_media_id, 'title': full_next_title, 'series_title': clean_s_title, 'season': next_s, 'episode': next_e, 'duration_sec': str(dur_sec) if dur_sec > 0 else '', 'poster': poster, 'background': background, 'clearlogo': clearlogo, 'clearart': clearlogo})})")
         return
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
@@ -1538,11 +1591,11 @@ def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="se
     item = xbmcgui.ListItem(label=full_next_title, path=final_url)
     item.setPath(final_url)
     item.setProperty("IsPlayable", "true")
-    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo)
+    art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, clearart=clearlogo)
     if art:
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
-        monitor_playback_for_trakt(cfg, bridged_id, "series", full_next_title, next_s, next_e, 0.0, source, meta_type or "series", clean_s_title, poster, background, clearlogo)
+        monitor_playback_for_trakt(cfg, bridged_id, "series", full_next_title, next_s, next_e, 0.0, source, meta_type or "series", clean_s_title, poster, background, clearlogo, clearlogo)
     xbmc.Player().play(final_url, item)
 
 
@@ -1550,9 +1603,9 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
     def _worker():
         xbmc.sleep(1500)
         player = xbmc.Player()
-        saw_playback, active_seconds, start_sent, paused_sent, seek_cooldown = False, 0, False, False, 0
+        saw_playback, active_seconds, start_sent = False, 0, False
         seeked_done = float(resume_start_sec or 0.0) <= 5.0
-        last_progress, max_progress, last_curr_time = None, 0.0, None
+        last_progress, max_progress = None, 0.0
         clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(series_title or title or "")).strip() or title
         for _ in range(14400):
             if not player.isPlayingVideo():
@@ -1569,30 +1622,15 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                     if target_seek > 5.0:
                         xbmc.sleep(600)
                         player.seekTime(target_seek)
-                        seek_cooldown = 3
                     seeked_done = True
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
-                    jumped = False
-                    if seek_cooldown > 0:
-                        seek_cooldown -= 1
-                    elif last_curr_time is not None:
-                        jumped = abs(curr_time - last_curr_time) >= TRAKT_SEEK_JUMP_SECONDS
-                    last_curr_time = curr_time
                     last_progress, max_progress = ratio, max(max_progress, ratio)
                     pct_now = max(1.0, min(99.0, ratio * 100.0))
                     if not start_sent and active_seconds >= 3:
                         start_sent = True
                         send_trakt_scrobble_action("start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
-                    is_paused = bool(xbmc.getCondVisibility("Player.Paused"))
-                    if jumped and start_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
-                        paused_sent = is_paused
-                        diag(f"Seek detectado ({curr_time:.1f}s) -> reenviando scrobble/{'pause' if is_paused else 'start'} ({pct_now:.1f}%)")
-                        send_trakt_scrobble_action("pause" if is_paused else "start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
-                    elif (is_paused and start_sent and not paused_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD) or ((not is_paused) and paused_sent):
-                        paused_sent = is_paused
-                        send_trakt_scrobble_action("pause" if is_paused else "start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
             except Exception:
                 pass
             xbmc.sleep(1000)
@@ -1605,12 +1643,12 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
             if next_info:
                 _prompt_next_episode_countdown(cfg, next_info, source, meta_type, poster, background, clearlogo)
             elif ok:
-                invalidate_state_caches_and_refresh(delay_ms=400)
+                invalidate_trakt_memory_cache()
         elif final_ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
             if start_sent:
                 send_trakt_scrobble_action("stop", cfg, min(89.9, final_ratio * 100.0), media_id, media_type, clean_show_title, season, episode, False)
             if send_trakt_playback_progress(cfg, final_ratio * 100.0, media_id, media_type, clean_show_title, season, episode):
-                invalidate_state_caches_and_refresh(delay_ms=400)
+                invalidate_trakt_memory_cache()
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -1744,6 +1782,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
     except Exception:
         pass
     cache[f"imdb2tmdb:{clean_imdb}"] = {"ts": now, "tmdb_id": found_id}
+    save_artwork_cache(cache)
     return found_id
 
 
@@ -1784,10 +1823,12 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
     has_full = all(k in entry for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres"))
     if entry and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and has_full:
-        return {"title_es": str(entry.get("title_es") or "").strip(), "overview": str(entry.get("overview") or "").strip(), "clearlogo": str(entry.get("clearlogo") or "").strip(), "clearart": str(entry.get("clearart") or "").strip(), "poster": str(entry.get("poster") or "").strip(), "background": str(entry.get("background") or "").strip(), "rating": float(entry.get("rating") or 0.0), "year": int(entry.get("year") or 0), "runtime_sec": int(entry.get("runtime_sec") or 0), "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [], "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}}, resolved_from_imdb
+        logo_c = str(entry.get("clearlogo") or "").strip()
+        return {"title_es": str(entry.get("title_es") or "").strip(), "overview": str(entry.get("overview") or "").strip(), "clearlogo": logo_c, "clearart": str(entry.get("clearart") or logo_c).strip(), "poster": str(entry.get("poster") or "").strip(), "background": str(entry.get("background") or "").strip(), "rating": float(entry.get("rating") or 0.0), "year": int(entry.get("year") or 0), "runtime_sec": int(entry.get("runtime_sec") or 0), "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [], "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}}, resolved_from_imdb
 
     title_es, overview_es = str(entry.get("title_es") or "").strip(), str(entry.get("overview") or "").strip()
-    logo_url, clearart_url, poster_url, bg_url = str(entry.get("clearlogo") or "").strip(), str(entry.get("clearart") or "").strip(), str(entry.get("poster") or "").strip(), str(entry.get("background") or "").strip()
+    logo_url, poster_url, bg_url = str(entry.get("clearlogo") or "").strip(), str(entry.get("poster") or "").strip(), str(entry.get("background") or "").strip()
+    clearart_url = str(entry.get("clearart") or logo_url).strip()
     rating_val, year_val, runtime_sec = float(entry.get("rating") or 0.0), int(entry.get("year") or 0), int(entry.get("runtime_sec") or 0)
     genres_list = entry.get("genres") if isinstance(entry.get("genres"), list) else []
     seasons_meta = entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}
@@ -1826,14 +1867,17 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
                 runtime_sec = int(mins) * 60
             picked_path = _pick_best_clearlogo_path(((d_json.get("images") or {}).get("logos")) or [])
             logo_url = f"https://image.tmdb.org/t/p/w500{picked_path}" if picked_path else ""
+            clearart_url = clearart_url or logo_url
             dirty = True
     except Exception as exc:
         log(f"Error obteniendo datos TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
 
-    result = {"title_es": title_es, "overview": overview_es, "clearlogo": logo_url, "clearart": clearart_url, "poster": poster_url, "background": bg_url, "rating": rating_val, "year": year_val, "runtime_sec": runtime_sec, "genres": genres_list, "seasons_meta": seasons_meta}
+    result = {"title_es": title_es, "overview": overview_es, "clearlogo": logo_url, "clearart": clearart_url or logo_url, "poster": poster_url, "background": bg_url, "rating": rating_val, "year": year_val, "runtime_sec": runtime_sec, "genres": genres_list, "seasons_meta": seasons_meta}
     if dirty:
         updated = dict(entry)
         updated["ts"] = now
+        if imdb_id:
+            updated["imdb_id"] = imdb_id
         updated.update(result)
         cache[cache_key] = updated
     return result, dirty
@@ -1857,7 +1901,8 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
         if tmdb_id:
             entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
             if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres")):
-                enriched_by_idx[idx] = {"title_es": str(entry.get("title_es") or "").strip(), "overview": str(entry.get("overview") or "").strip(), "clearlogo": str(entry.get("clearlogo") or "").strip(), "clearart": str(entry.get("clearart") or "").strip(), "poster": str(entry.get("poster") or "").strip(), "background": str(entry.get("background") or "").strip(), "rating": float(entry.get("rating") or 0.0), "year": int(entry.get("year") or 0), "runtime_sec": int(entry.get("runtime_sec") or 0), "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [], "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}}
+                logo_c = str(entry.get("clearlogo") or "").strip()
+                enriched_by_idx[idx] = {"title_es": str(entry.get("title_es") or "").strip(), "overview": str(entry.get("overview") or "").strip(), "clearlogo": logo_c, "clearart": str(entry.get("clearart") or logo_c).strip(), "poster": str(entry.get("poster") or "").strip(), "background": str(entry.get("background") or "").strip(), "rating": float(entry.get("rating") or 0.0), "year": int(entry.get("year") or 0), "runtime_sec": int(entry.get("runtime_sec") or 0), "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [], "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}}
                 cache_hits += 1
                 continue
         to_fetch.append((idx, tmdb_id, is_series, imdb_id))
@@ -2127,7 +2172,7 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
     poster = str(t_info.get("poster") or meta_obj.get("poster") or "").strip()
     background = str(t_info.get("background") or meta_obj.get("background") or meta_obj.get("fanart") or "").strip()
     resolved_logo = str(clearlogo_url or t_info.get("clearlogo") or meta_obj.get("logo") or meta_obj.get("clearlogo") or "").strip()
-    resolved_clearart = str(t_info.get("clearart") or meta_obj.get("clearart") or "").strip()
+    resolved_clearart = str(t_info.get("clearart") or meta_obj.get("clearart") or resolved_logo).strip()
     art = build_art_dict(poster=poster, background=background, clearlogo=resolved_logo, thumb=str(meta_obj.get("thumbnail") or poster or background).strip(), clearart=resolved_clearart)
     if art:
         list_item.setArt(art)
@@ -2177,7 +2222,7 @@ def list_root_catalogs(cfg, force_refresh=False):
             notify(ADDON_NAME, "Catálogos actualizados", xbmcgui.NOTIFICATION_INFO)
     if HANDLE < 0:
         if force_refresh:
-            invalidate_state_caches_and_refresh()
+            invalidate_trakt_memory_cache()
         return
     main_logo = str(pelis_manifest.get("logo") or reborn_manifest.get("logo") or "").strip()
     for label, params in (("Películas", {"action": "section_menu", "section": "movie"}), ("Series", {"action": "section_menu", "section": "series"}), ("Ajustes", {"action": "settings_menu"})):
@@ -2433,7 +2478,7 @@ def list_trakt_progress(cfg, params=None):
             continue
         title, year = str(show.get("title") or "Serie").strip(), str(show.get("year") or "").strip()
         tmdb_num, imdb_val = re.sub(r"\D", "", str(ids.get("tmdb") or "")), str(ids.get("imdb") or "").strip()
-        prog_rec = next((sp[k] for k in _build_show_lookup_keys(sid, imdb_val, tmdb_num, title) if isinstance(sp.get(k), dict)), {})
+        prog_rec = next((sp[k] for k in _build_show_lookup_keys(sid, imdb_val, tmdb_num, title, include_aliases=True) if isinstance(sp.get(k), dict)), {})
         completed, aired = parse_int_safe(prog_rec.get("completed"), 0), parse_int_safe(prog_rec.get("aired"), 0)
         if aired > 0 and completed >= aired and not _has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid):
             continue
@@ -2594,7 +2639,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis", lim
         poster_url = str(t_info.get("poster") or meta.get("poster") or "").strip()
         bg_url = str(t_info.get("background") or meta.get("background") or meta.get("fanart") or "").strip()
         clearlogo_url = str(t_info.get("clearlogo") or "").strip()
-        clearart_url = str(t_info.get("clearart") or "").strip()
+        clearart_url = str(t_info.get("clearart") or clearlogo_url).strip()
         year_val = int(t_info.get("year") or 0) or extract_year_value(meta)
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
         tmdb_id, imdb_id = extract_tmdb_id(meta), extract_imdb_id(meta)
@@ -2604,7 +2649,10 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis", lim
             seasons_m = t_info.get("seasons_meta") if isinstance(t_info.get("seasons_meta"), dict) else {}
             pos_seasons = [(parse_int_safe(k_s, -1), v) for k_s, v in seasons_m.items() if parse_int_safe(k_s, -1) > 0 and isinstance(v, dict)]
             show_total_eps = sum(parse_int_safe(v.get("episode_count"), 0) for _, v in pos_seasons) if pos_seasons else (parse_int_safe((seasons_m.get("0") or {}).get("episode_count"), 0) if isinstance(seasons_m.get("0"), dict) else 0)
-            show_watched_eps = max(get_show_watched_count(cfg, item_id, imdb_id, tmdb_id, orig_title), get_show_watched_count(cfg, item_id, imdb_id, tmdb_id, base_title))
+            show_watched_eps = max(
+                get_show_watched_count(cfg, item_id, imdb_id, tmdb_id, orig_title),
+                get_show_watched_count(cfg, item_id, imdb_id, tmdb_id, base_title),
+            )
             watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
         else:
             resume_info = get_trakt_resume_info(cfg, item_id, imdb_id, tmdb_id, False, duration_sec=duration_sec)
@@ -2906,7 +2954,10 @@ def list_series_seasons(cfg, params):
         air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()
         ep_total = aired_season_eps.get(s_num) or parse_int_safe(s_info.get("episode_count"), 0)
         s_poster = str(s_info.get("poster") or poster).strip()
-        s_watched_cnt = max(get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num), get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num))
+        s_watched_cnt = max(
+            get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num),
+            get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num),
+        )
         li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=" · ".join(p for p in (air_date[:10], f"{ep_total} episodios" if ep_total > 0 else "") if p))
         info_tag = li.getVideoInfoTag()
         info_tag.setTitle(f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0")
@@ -2918,7 +2969,7 @@ def list_series_seasons(cfg, params):
         info_tag.setMediaType("season")
         apply_episode_counts_to_listitem(li, s_watched_cnt, ep_total)
         add_trakt_context_menu(li, pelis_base_id or series_id, "series", series_title_es, s_num)
-        art = build_art_dict(poster=s_poster, background=background, clearlogo=clearlogo)
+        art = build_art_dict(poster=s_poster, background=background, clearlogo=clearlogo, clearart=clearlogo)
         if art:
             li.setArt(art)
         xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "episodes", "source": source, "meta_type": meta_type, "series_id": series_id, "pelis_base_id": pelis_base_id, "season": str(s_num), "title": series_title_es, "poster": s_poster, "background": background, "clearlogo": clearlogo}), li, isFolder=True)
@@ -2967,7 +3018,10 @@ def list_season_episodes(cfg, params):
     for ep in episodes:
         en = parse_int_safe(ep.get("episode"), 0)
         if en > 0:
-            wf = bool(is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, orig_show_title, True, target_season, en) or is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, series_title_es, True, target_season, en))
+            wf = bool(
+                is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, orig_show_title, True, target_season, en)
+                or is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, series_title_es, True, target_season, en)
+            )
             watched_by_ep_num[en] = wf
             if wf:
                 watched_ep_nums.add(en)
@@ -3013,10 +3067,10 @@ def list_season_episodes(cfg, params):
                 pass
         info_tag.setMediaType("episode")
         add_trakt_context_menu(li, ep_id, "series", series_title_es, target_season, en)
-        art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=str(ep.get("thumbnail") or poster or background).strip())
+        art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=str(ep.get("thumbnail") or poster or background).strip(), clearart=clearlogo)
         if art:
             li.setArt(art)
-        xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "play", "source": source, "meta_type": meta_type, "media_type": "series", "media_id": ep_id, "title": f"{series_title_es} ({display_label})", "series_title": series_title_es, "season": str(target_season), "episode": str(en), "duration_sec": str(duration_sec) if duration_sec > 0 else "", "poster": poster, "background": background, "clearlogo": clearlogo}), li, isFolder=False)
+        xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "play", "source": source, "meta_type": meta_type, "media_type": "series", "media_id": ep_id, "title": f"{series_title_es} ({display_label})", "series_title": series_title_es, "season": str(target_season), "episode": str(en), "duration_sec": str(duration_sec) if duration_sec > 0 else "", "poster": poster, "background": background, "clearlogo": clearlogo, "clearart": clearlogo}), li, isFolder=False)
     xbmcplugin.addSortMethod(HANDLE, xbmcplugin.SORT_METHOD_NONE)
     xbmcplugin.setContent(HANDLE, "episodes")
     close_handle(succeeded=True, cache_to_disc=False)
@@ -3198,7 +3252,7 @@ def _hydrate_playback_artwork_and_meta(cfg, media_id, is_series, title, year_str
         poster = poster or str(entry.get("poster") or "").strip()
         background = background or str(entry.get("background") or "").strip()
         clearlogo = clearlogo or str(entry.get("clearlogo") or "").strip()
-        clearart = clearart or str(entry.get("clearart") or "").strip()
+        clearart = clearart or str(entry.get("clearart") or clearlogo).strip()
         if dur_sec <= 0:
             dur_sec = int(entry.get("runtime_sec") or 0)
         if year_val <= 0:
@@ -3212,13 +3266,14 @@ def _hydrate_playback_artwork_and_meta(cfg, media_id, is_series, title, year_str
             poster = poster or str(t_meta.get("poster") or "").strip()
             background = background or str(t_meta.get("background") or "").strip()
             clearlogo = clearlogo or str(t_meta.get("clearlogo") or "").strip()
-            clearart = clearart or str(t_meta.get("clearart") or "").strip()
+            clearart = clearart or str(t_meta.get("clearart") or clearlogo).strip()
             if dur_sec <= 0:
                 dur_sec = int(t_meta.get("runtime_sec") or 0)
             if year_val <= 0:
                 year_val = int(t_meta.get("year") or 0)
             title = title or str(t_meta.get("title_es") or "").strip()
 
+    clearart = clearart or clearlogo
     return title, year_val, dur_sec, poster, background, clearlogo, clearart, imdb_id, tmdb_id
 
 
@@ -3226,7 +3281,7 @@ def play_media(cfg, params):
     poster = clean_val(params.get("poster"))
     background = clean_val(params.get("background"))
     clearlogo = clean_val(params.get("clearlogo"))
-    clearart = clean_val(params.get("clearart"))
+    clearart = clean_val(params.get("clearart")) or clearlogo
     year_param = clean_val(params.get("year"))
     source = clean_val(params.get("source")).lower() or "pelis"
     if not cfg["manifest_url"] and not cfg["reborn_manifest_url"]:
@@ -3269,7 +3324,7 @@ def play_media(cfg, params):
 
     resume_start_sec = 0.0
     if get_trakt_access_token(cfg, False):
-        res_info = get_trakt_resume_info(cfg, media_id, is_series=(media_type == "series"), season=season, episode=episode, duration_sec=known_duration_sec)
+        res_info = get_trakt_resume_info(cfg, media_id, imdb_id=imdb_id, tmdb_id=tmdb_id, is_series=(media_type == "series"), season=season, episode=episode, duration_sec=known_duration_sec)
         if isinstance(res_info, dict) and 0.5 <= float(res_info.get("progress") or 0.0) < 90.0:
             res_sec_val = (float(res_info["progress"]) / 100.0) * float(known_duration_sec or (5400 if media_type == "movie" else 2700))
             choice = xbmcgui.Dialog().select(title or "Reanudar reproducción", [f"Reanudar desde {format_seconds_hhmmss(res_sec_val)}", "Empezar desde el principio"])
@@ -3333,7 +3388,7 @@ def main():
         close_handle(succeeded=False)
     elif action == "trakt_sync":
         if sync_trakt_database(cfg, True, True)[0]:
-            invalidate_state_caches_and_refresh(delay_ms=300)
+            invalidate_trakt_memory_cache()
         close_handle(succeeded=False)
     elif action == "section_menu":
         list_section_menu(cfg, params)
@@ -3349,11 +3404,10 @@ def main():
         list_trakt_user_lists(cfg, params)
     elif action == "trakt_set_watched":
         if send_trakt_watched_state(cfg, str(params.get("watched") or "1") == "1", clean_val(params.get("media_id")), clean_val(params.get("media_type")), clean_val(params.get("title")), clean_val(params.get("season")), clean_val(params.get("episode")), False):
-            invalidate_state_caches_and_refresh(delay_ms=300)
+            invalidate_trakt_memory_cache()
         close_handle(succeeded=False)
     elif action == "trakt_reset_progress":
-        if reset_trakt_progress_state(cfg, clean_val(params.get("media_id")), clean_val(params.get("media_type")), clean_val(params.get("title")), clean_val(params.get("season")), clean_val(params.get("episode")), False):
-            invalidate_state_caches_and_refresh(delay_ms=400)
+        reset_trakt_progress_state(cfg, clean_val(params.get("media_id")), clean_val(params.get("media_type")), clean_val(params.get("title")), clean_val(params.get("season")), clean_val(params.get("episode")), False)
         close_handle(succeeded=False)
     elif action == "reborn_genres":
         list_reborn_genres(cfg, params)
