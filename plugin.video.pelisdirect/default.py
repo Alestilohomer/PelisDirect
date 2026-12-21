@@ -297,6 +297,15 @@ def trigger_kodi_widgets_refresh(delay_ms=0, reload_skin=False):
                 xbmc.executebuiltin("Container.Refresh")
             except Exception:
                 pass
+            for cid in (301, 9500, 993100):
+                try:
+                    xbmc.executebuiltin(f"Control.Message({cid},refresh,0,home)")
+                except Exception:
+                    pass
+            try:
+                xbmc.executebuiltin("XBMC.RunScript(plugin.video.themoviedb.helper,reload_widgets=true)")
+            except Exception:
+                pass
 
     if delay_ms > 0:
         threading.Thread(target=_do_refresh, daemon=True).start()
@@ -1541,7 +1550,36 @@ def _prompt_next_episode_countdown(cfg, next_info, source="pelis", meta_type="se
     xbmc.Player().play(final_url, item)
 
 
-def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0, source="pelis", meta_type="series", series_title="", poster="", background="", clearlogo=""):
+def _sync_player_listitem_art(poster="", background="", clearlogo="", clearart=""):
+    def _worker():
+        player = xbmc.Player()
+        for _ in range(12):
+            if player.isPlayingVideo():
+                break
+            xbmc.sleep(300)
+        if not player.isPlayingVideo():
+            return
+        xbmc.sleep(800)
+        try:
+            art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=poster or background, clearart=clearart)
+            if not art:
+                return
+            item = player.getPlayingItem()
+            if item is not None:
+                item.setArt(art)
+                try:
+                    player.updateInfoTag(item)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0, source="pelis", meta_type="series", series_title="", poster="", background="", clearlogo="", clearart=""):
+    _sync_player_listitem_art(poster=poster, background=background, clearlogo=clearlogo, clearart=clearart)
+
     def _worker():
         xbmc.sleep(1500)
         player = xbmc.Player()
@@ -1593,12 +1631,12 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
             if next_info:
                 _prompt_next_episode_countdown(cfg, next_info, source, meta_type, poster, background, clearlogo)
             elif ok:
-                invalidate_state_caches_and_refresh(delay_ms=1100)
+                invalidate_state_caches_and_refresh(delay_ms=400)
         elif final_ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
             if start_sent:
                 send_trakt_scrobble_action("stop", cfg, min(89.9, final_ratio * 100.0), media_id, media_type, clean_show_title, season, episode, False)
             if send_trakt_playback_progress(cfg, final_ratio * 100.0, media_id, media_type, clean_show_title, season, episode):
-                invalidate_state_caches_and_refresh(delay_ms=1100)
+                invalidate_state_caches_and_refresh(delay_ms=400)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -2638,7 +2676,7 @@ def list_catalog_items(cfg, params):
         payload = resp.json()
     except Exception as exc:
         log(f"Error consultando catálogo '{cat_url}': {exc}", xbmc.LOGERROR)
-        notify(ADDON_NAME, "Error al cargar el catálogo", xbmcgui.NOTIFICATION_ERROR)
+        notify(ADDON_NAME, "Error al cargar el catálogo", xbmc.NOTIFICATION_ERROR)
         close_handle(succeeded=False)
         return
     if cfg.get("show_filter_in_catalogs") and len(genre_options) > 1:
@@ -3296,7 +3334,7 @@ def play_media(cfg, params):
     if art:
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
-        monitor_playback_for_trakt(cfg, media_id, media_type, title, season, episode, resume_start_sec, source, meta_type or "series", series_title, poster, background, clearlogo)
+        monitor_playback_for_trakt(cfg, media_id, media_type, title, season, episode, resume_start_sec, source, meta_type or "series", series_title, poster, background, clearlogo, clearart)
     if HANDLE >= 0:
         xbmcplugin.setResolvedUrl(HANDLE, True, item)
     else:
