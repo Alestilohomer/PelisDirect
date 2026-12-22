@@ -10,7 +10,7 @@ from .storage import (
 )
 
 _ARTWORK_CACHE_MEM = None
-_ARTWORK_CACHE_LOCK = threading.Lock()
+_ARTWORK_CACHE_LOCK = threading.RLock()
 
 
 def load_artwork_cache(force_reload=False):
