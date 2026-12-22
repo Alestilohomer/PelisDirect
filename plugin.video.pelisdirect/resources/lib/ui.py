@@ -27,7 +27,7 @@ from .tmdb_meta import (
 )
 from .trakt_sync import (
     authorize_trakt_dialog, get_season_watched_count, get_show_watched_count,
-    get_trakt_access_token, get_trakt_playback_map, get_trakt_resume_info,
+    get_trakt_access_token, get_trakt_resume_info,
     has_any_show_playback_progress, invalidate_trakt_db_mem,
     is_item_watched_in_trakt, load_trakt_db_disk, monitor_playback_for_trakt,
     reset_trakt_progress_state, send_trakt_watched_state, sync_trakt_database,
@@ -655,8 +655,10 @@ def list_catalog_items(handle, addon_url, cfg, params):
     current_skip = int(skip_str) if skip_str.isdigit() else 0
     extra_args = {k: v for k, v in (("genre", active_genre), ("skip", current_skip if (supports_skip and current_skip > 0) else None)) if v is not None}
     cat_url = build_catalog_url(get_source_manifest_url(cfg, source), media_type, catalog_id, extra_args)
+    log(f"catalog fetch start: {cat_url}")
     try:
         resp, skipped_cd = http_get_with_provider_health(cat_url, source, TIMEOUT)
+        log(f"catalog fetch end: skipped={skipped_cd} status={getattr(resp, 'status_code', None)}")
         if skipped_cd or resp is None:
             close_handle(handle, succeeded=False)
             return
@@ -683,6 +685,7 @@ def list_catalog_items(handle, addon_url, cfg, params):
         if (current_skip + PAGE_SIZE) < len(metas):
             next_skip = current_skip + PAGE_SIZE
             _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "catalog", "source": source, "type": media_type, "id": catalog_id, "genre": active_genre, "skip": str(next_skip), "sort_recent": "1" if sort_recent else ""}), next_skip)
+    log(f"catalog fin [{source}] {catalog_id} rendered={rendered_count}")
     xbmcplugin.setContent(handle, "tvshows" if media_type in ("series", "tv", "anime") else "movies")
     close_handle(handle, succeeded=True, cache_to_disc=False)
 
@@ -1041,7 +1044,8 @@ def _prompt_next_episode_countdown(addon_url, cfg, next_info, source="pelis", me
     if art:
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
-        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo)) if (nxt := _find_next_episode_info(cfg, next_media_id, clean_s_title, next_s, next_e, source, meta_type or "series")) else None
+        nxt = _find_next_episode_info(cfg, next_media_id, clean_s_title, next_s, next_e, source, meta_type or "series")
+        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo)) if nxt else None
         monitor_playback_for_trakt(cfg, bridged_id, "series", full_next_title, next_s, next_e, 0.0, next_cb)
     xbmc.Player().play(final_url, item)
 
@@ -1067,19 +1071,8 @@ def _read_last_tmdbhelper_play_from_log():
 
 
 def _resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
-    from .storage import TMDB_PUBLIC_API_KEY, get_http_session
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    if not clean_tmdb:
-        return "", "", ""
-    try:
-        resp = get_http_session().get(f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"}, timeout=10)
-        if resp.ok:
-            data = resp.json()
-            ext = data.get("external_ids") or {}
-            return str(ext.get("imdb_id") or data.get("imdb_id") or "").strip(), str(data.get("title") or data.get("name") or "").strip(), ""
-    except Exception:
-        pass
-    return "", "", ""
+    from .tmdb_meta import resolve_metadata_from_tmdb_id as _resolve_tmdb
+    return _resolve_tmdb(tmdb_id, is_series)
 
 
 def _hydrate_playback_artwork_and_meta(media_id, is_series, title, year_str, dur_str, poster, background, clearlogo):
@@ -1197,7 +1190,8 @@ def play_media(handle, addon_url, cfg, params):
     if art:
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
-        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo)) if (media_type == "series" and parse_int_safe(season, 0) > 0 and parse_int_safe(episode, 0) > 0 and (nxt := _find_next_episode_info(cfg, media_id, series_title or title, season, episode, source, meta_type or "series"))) else None
+        nxt = _find_next_episode_info(cfg, media_id, series_title or title, season, episode, source, meta_type or "series") if (media_type == "series" and parse_int_safe(season, 0) > 0 and parse_int_safe(episode, 0) > 0) else None
+        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo)) if nxt else None
         monitor_playback_for_trakt(cfg, media_id, media_type, series_title or title, season, episode, resume_start_sec, next_cb)
     if handle >= 0:
         xbmcplugin.setResolvedUrl(handle, True, item)
