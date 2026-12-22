@@ -1,7 +1,9 @@
 import sys
+import traceback
 import urllib.parse
+import xbmc
 from resources.lib.storage import (
-    ADDON_ID, ADDON_NAME, close_handle, load_config, log,
+    ADDON_ID, close_handle, load_config, log,
     should_allow_root_refresh, trigger_kodi_widgets_refresh,
 )
 from resources.lib.ui import (
@@ -95,4 +97,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        log(f"ERROR NO CAPTURADO:\n{traceback.format_exc()}", xbmc.LOGERROR)
+        close_handle(HANDLE, succeeded=False)
