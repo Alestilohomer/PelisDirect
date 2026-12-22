@@ -488,6 +488,35 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     return count
 
 
+def _collect_recent_show_history_map(cfg, limit=100):
+    """Devuelve {clave_serie: max_watched_at_iso} desde /users/me/history/shows."""
+    hist = trakt_request("GET", "/users/me/history/shows", cfg, {"page": "1", "limit": str(limit)}, auth_required=True, notify_missing=False, timeout_sec=5.0)
+    out = {}
+    if not isinstance(hist, list):
+        return out
+    for entry in hist:
+        if not isinstance(entry, dict):
+            continue
+        ts = str(entry.get("watched_at") or "").strip()
+        if not ts:
+            continue
+        show = entry.get("show") or {}
+        ids = show.get("ids") or {}
+        title = str(show.get("title") or "").strip()
+        imdb_val = str(ids.get("imdb") or "").strip()
+        tmdb_num = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+        trakt_num = re.sub(r"\D", "", str(ids.get("trakt") or ""))
+        for k in (
+            ([imdb_val] if imdb_val else [])
+            + ([f"tmdb:{tmdb_num}"] if tmdb_num else [])
+            + ([f"trakt:{trakt_num}"] if trakt_num else [])
+            + ([f"title:{normalize_title_key(title)}"] if normalize_title_key(title) else [])
+        ):
+            if ts > out.get(k, ""):
+                out[k] = ts
+    return out
+
+
 def list_trakt_progress(handle, addon_url, cfg, params=None):
     if handle < 0:
         return
@@ -497,7 +526,26 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         close_handle(handle, succeeded=False)
         return
     db = load_trakt_db_disk()
-    sp, pb_map = db.get("shows_progress") or {}, db.get("playback") or {}
+    sp = db.get("shows_progress") or {}
+    sw = db.get("show_watched") or {}
+    pb_map = db.get("playback") or {}
+    recent_hist = _collect_recent_show_history_map(cfg, limit=120)
+
+    def _lookup_keys(media_id, imdb_val, tmdb_num, trakt_num, title_val):
+        keys = []
+        if imdb_val:
+            keys.append(imdb_val)
+        if tmdb_num:
+            keys.append(f"tmdb:{tmdb_num}")
+        if trakt_num:
+            keys.append(f"trakt:{trakt_num}")
+        if media_id and media_id not in keys:
+            keys.append(media_id)
+        t_key = normalize_title_key(title_val)
+        if t_key:
+            keys.append(f"title:{t_key}")
+        return keys
+
     active_rows = []
     for entry in data:
         if not isinstance(entry, dict):
@@ -507,24 +555,60 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         sid = extract_best_trakt_id(ids)
         if not sid:
             continue
-        title, year = str(show.get("title") or "Serie").strip(), str(show.get("year") or "").strip()
-        tmdb_num, imdb_val = re.sub(r"\D", "", str(ids.get("tmdb") or "")), str(ids.get("imdb") or "").strip()
-        prog_rec = next((sp[k] for k in (([imdb_val] if imdb_val else []) + ([f"tmdb:{tmdb_num}"] if tmdb_num else [])) if isinstance(sp.get(k), dict)), {})
-        completed, aired = parse_int_safe(prog_rec.get("completed"), 0), parse_int_safe(prog_rec.get("aired"), 0)
-        if aired > 0 and completed >= aired and not has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid):
+        title = str(show.get("title") or "Serie").strip()
+        year = str(show.get("year") or "").strip()
+        tmdb_num = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+        imdb_val = str(ids.get("imdb") or "").strip()
+        trakt_num = re.sub(r"\D", "", str(ids.get("trakt") or ""))
+        keys = _lookup_keys(sid, imdb_val, tmdb_num, trakt_num, title)
+
+        prog_rec = next((sp[k] for k in keys if isinstance(sp.get(k), dict)), {})
+        completed = parse_int_safe(prog_rec.get("completed"), 0)
+        aired = parse_int_safe(prog_rec.get("aired"), 0)
+        watched_cnt = max([completed] + [parse_int_safe(sw.get(k), 0) for k in keys])
+        has_pb = has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid)
+
+        last_watched = str(entry.get("last_watched_at") or "").strip()
+        last_hist = max([recent_hist.get(k, "") for k in keys] + [""])
+        sort_ts = max(last_watched, last_hist)
+
+        is_completed_show = (aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0)
+        # Revisualización activa: serie ya completada con reproducción parcial actual o historial reciente posterior
+        is_rewatching = is_completed_show and (has_pb or (bool(last_hist) and last_hist >= last_watched and bool(pb_map)))
+
+        if is_completed_show and not is_rewatching:
             continue
-        active_rows.append((str(entry.get("last_watched_at") or "").strip(), sid, title, year, tmdb_num, imdb_val))
+
+        active_rows.append((sort_ts, sid, title, year, tmdb_num, imdb_val))
+
     active_rows.sort(key=lambda r: r[0], reverse=True)
     page_rows = active_rows[offset:offset + PAGE_SIZE]
-    summaries = fetch_tmdb_summaries_parallel([(r[4], True, r[5]) for r in page_rows if r[4] or r[5]], sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
+    summaries = fetch_tmdb_summaries_parallel(
+        [(r[4], True, r[5]) for r in page_rows if r[4] or r[5]],
+        sanitize_plot_fn=sanitize_plot_text,
+        is_aired_fn=is_aired_date,
+        parse_int_fn=parse_int_safe,
+    )
     metas = []
     for _, sid, title, year, tmdb_num, imdb_val in page_rows:
         t_sum = summaries.get((tmdb_num or imdb_val, True), {}) if (tmdb_num or imdb_val) else {}
         ov = str(t_sum.get("overview") or t_sum.get("description") or "").strip()
-        metas.append({"id": sid, "type": "series", "name": str(t_sum.get("title_es") or "").strip() or title, "orig_title": title, "tmdb_id": tmdb_num, "imdb_id": imdb_val, "poster": t_sum.get("poster") or "", "background": t_sum.get("background") or "", "description": ov, "overview": ov, "releaseInfo": year or t_sum.get("year") or "", "runtime": t_sum.get("runtime") or "", "imdbRating": t_sum.get("rating") or ""})
+        metas.append({
+            "id": sid, "type": "series",
+            "name": str(t_sum.get("title_es") or "").strip() or title,
+            "orig_title": title, "tmdb_id": tmdb_num, "imdb_id": imdb_val,
+            "poster": t_sum.get("poster") or "", "background": t_sum.get("background") or "",
+            "description": ov, "overview": ov,
+            "releaseInfo": year or t_sum.get("year") or "",
+            "runtime": t_sum.get("runtime") or "", "imdbRating": t_sum.get("rating") or "",
+        })
     render_metas_directory(handle, addon_url, cfg, metas, "series", "pelis", limit=PAGE_SIZE)
     if (offset + PAGE_SIZE) < len(active_rows):
-        _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "trakt_progress", "offset": str(offset + PAGE_SIZE)}), offset + PAGE_SIZE)
+        _add_next_page_item(
+            handle,
+            build_plugin_url(addon_url, {"action": "trakt_progress", "offset": str(offset + PAGE_SIZE)}),
+            offset + PAGE_SIZE,
+        )
     xbmcplugin.setContent(handle, "tvshows")
     close_handle(handle, succeeded=True, cache_to_disc=False)
 
