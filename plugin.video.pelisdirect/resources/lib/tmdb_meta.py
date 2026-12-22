@@ -1,1 +1,330 @@
-a
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import xbmc
+from .storage import (
+    ARTWORK_CACHE_PATH, ARTWORK_CACHE_TTL, TMDB_PUBLIC_API_KEY,
+    atomic_write_json, diag, get_http_session, log,
+)
+
+_ARTWORK_CACHE_MEM = None
+_ARTWORK_CACHE_LOCK = threading.Lock()
+
+
+def load_artwork_cache(force_reload=False):
+    global _ARTWORK_CACHE_MEM
+    with _ARTWORK_CACHE_LOCK:
+        if not force_reload and isinstance(_ARTWORK_CACHE_MEM, dict):
+            return _ARTWORK_CACHE_MEM
+        try:
+            with open(ARTWORK_CACHE_PATH, "r", encoding="utf-8") as f:
+                data = json_load(f.read())
+            if isinstance(data, dict):
+                _ARTWORK_CACHE_MEM = data
+                return _ARTWORK_CACHE_MEM
+        except Exception:
+            pass
+        _ARTWORK_CACHE_MEM = {}
+        return _ARTWORK_CACHE_MEM
+
+
+def json_load(raw):
+    import json
+    return json.loads(raw)
+
+
+def save_artwork_cache(cache_dict):
+    global _ARTWORK_CACHE_MEM
+    with _ARTWORK_CACHE_LOCK:
+        _ARTWORK_CACHE_MEM = dict(cache_dict) if isinstance(cache_dict, dict) else {}
+        atomic_write_json(ARTWORK_CACHE_PATH, _ARTWORK_CACHE_MEM)
+
+
+def extract_tmdb_id(meta_obj):
+    if not isinstance(meta_obj, dict):
+        return ""
+    for k in ("moviedb_id", "tmdb_id"):
+        m = re.search(r"\b(\d+)\b", str(meta_obj.get(k) or "").strip())
+        if m:
+            return m.group(1)
+    raw_id = str(meta_obj.get("id") or "").strip()
+    if raw_id.startswith("tmdb:") and raw_id.split(":", 1)[1].split(":", 1)[0].isdigit():
+        return raw_id.split(":", 1)[1].split(":", 1)[0]
+    m_post = re.search(r"[?&]tmdb_id=(\d+)", str(meta_obj.get("poster") or ""))
+    return m_post.group(1) if m_post else ""
+
+
+def extract_imdb_id(meta_obj):
+    if not isinstance(meta_obj, dict):
+        return ""
+    for k in ("imdb_id", "imdb"):
+        raw = str(meta_obj.get(k) or "").strip()
+        if raw.startswith("tt"):
+            return raw.split(":", 1)[0]
+    raw_id = str(meta_obj.get("id") or "").strip()
+    if raw_id.startswith("tt"):
+        return raw_id.split(":", 1)[0]
+    m_imp = re.search(r"[?&]imdb_id=(tt\d+)", str(meta_obj.get("poster") or ""))
+    return m_imp.group(1) if m_imp else ""
+
+
+def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
+    clean_imdb = str(imdb_id or "").strip()
+    if not clean_imdb.startswith("tt"):
+        return ""
+    now = time.time()
+    cache_key = f"imdb2tmdb:{clean_imdb}"
+    with _ARTWORK_CACHE_LOCK:
+        cache = load_artwork_cache()
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
+            return str(cached.get("tmdb_id") or "").strip()
+    found_id = ""
+    try:
+        resp = get_http_session().get(
+            f"https://api.themoviedb.org/3/find/{clean_imdb}",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"},
+            timeout=3.5,
+        )
+        if resp.ok:
+            data = resp.json()
+            bucket = (data.get("tv_results" if is_series else "movie_results") or []) or (
+                (data.get("movie_results") or []) + (data.get("tv_results") or [])
+            )
+            if bucket and isinstance(bucket[0], dict) and bucket[0].get("id"):
+                found_id = str(bucket[0]["id"]).strip()
+    except Exception:
+        pass
+    with _ARTWORK_CACHE_LOCK:
+        cache = dict(load_artwork_cache())
+        cache[cache_key] = {"ts": now, "tmdb_id": found_id}
+        save_artwork_cache(cache)
+    return found_id
+
+
+def _pick_best_clearlogo_path(logos):
+    if not isinstance(logos, list) or not logos:
+        return ""
+    valid = []
+    for lg in logos:
+        if not isinstance(lg, dict):
+            continue
+        fp = str(lg.get("file_path") or "").strip()
+        if not fp:
+            continue
+        lang = str(lg.get("iso_639_1") or "").strip().lower()
+        vote = float(lg.get("vote_average") or 0.0) if str(lg.get("vote_average") or "").strip() else 0.0
+        aspect = float(lg.get("aspect_ratio") or 0.0) if str(lg.get("aspect_ratio") or "").strip() else 0.0
+        valid.append((fp, lang, vote, aspect))
+    if not valid:
+        return ""
+    for pref in (("es", "es-es"), ("en",)):
+        sub = [x for x in valid if x[1] in pref]
+        if sub:
+            sub.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
+            return sub[0][0]
+    valid.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
+    return valid[0][0]
+
+
+def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
+    clean_id, resolved_from_imdb = re.sub(r"\D", "", str(tmdb_id or "")), False
+    if not clean_id and imdb_id:
+        clean_id = resolve_tmdb_id_from_imdb(imdb_id, is_series)
+        resolved_from_imdb = bool(clean_id)
+    if not clean_id:
+        return {}, resolved_from_imdb
+    ep_type = "tv" if is_series else "movie"
+    cache_key = f"{ep_type}:{clean_id}"
+    now = time.time()
+    with _ARTWORK_CACHE_LOCK:
+        cache = load_artwork_cache()
+        entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
+        has_full = all(k in entry for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres"))
+        if entry and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and has_full:
+            return {
+                "title_es": str(entry.get("title_es") or "").strip(),
+                "overview": str(entry.get("overview") or "").strip(),
+                "clearlogo": str(entry.get("clearlogo") or "").strip(),
+                "poster": str(entry.get("poster") or "").strip(),
+                "background": str(entry.get("background") or "").strip(),
+                "rating": float(entry.get("rating") or 0.0),
+                "year": int(entry.get("year") or 0),
+                "runtime_sec": int(entry.get("runtime_sec") or 0),
+                "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
+                "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
+            }, resolved_from_imdb
+
+    title_es = str(entry.get("title_es") or "").strip()
+    overview_es = str(entry.get("overview") or "").strip()
+    logo_url = str(entry.get("clearlogo") or "").strip()
+    poster_url = str(entry.get("poster") or "").strip()
+    bg_url = str(entry.get("background") or "").strip()
+    rating_val = float(entry.get("rating") or 0.0)
+    year_val = int(entry.get("year") or 0)
+    runtime_sec = int(entry.get("runtime_sec") or 0)
+    genres_list = entry.get("genres") if isinstance(entry.get("genres"), list) else []
+    seasons_meta = entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}
+    dirty = resolved_from_imdb
+
+    try:
+        resp_d = get_http_session().get(
+            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "images", "include_image_language": "es-ES,es,en,null"},
+            timeout=4.0,
+        )
+        if resp_d.ok:
+            d_json = resp_d.json()
+            title_es = str((d_json.get("name") if is_series else d_json.get("title")) or d_json.get("title") or d_json.get("name") or title_es).strip()
+            raw_ov = str(d_json.get("overview") or "").strip()
+            if sanitize_plot_fn:
+                raw_ov = sanitize_plot_fn(raw_ov)
+            if raw_ov:
+                overview_es = raw_ov
+            if d_json.get("poster_path"):
+                poster_url = f"https://image.tmdb.org/t/p/w500{d_json['poster_path']}"
+            if d_json.get("backdrop_path"):
+                bg_url = f"https://image.tmdb.org/t/p/w1280{d_json['backdrop_path']}"
+            if float(d_json.get("vote_average") or 0.0) > 0.0:
+                rating_val = round(float(d_json["vote_average"]), 1)
+            m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", str(d_json.get("release_date") or d_json.get("first_air_date") or ""))
+            if m_yr:
+                year_val = int(m_yr.group(1))
+            parsed_genres = [str(g.get("name") or "").strip() for g in (d_json.get("genres") or []) if isinstance(g, dict) and str(g.get("name") or "").strip()]
+            if parsed_genres:
+                genres_list = parsed_genres
+            if is_series and isinstance(d_json.get("seasons"), list) and parse_int_fn and is_aired_fn:
+                parsed_seasons = {}
+                for s_obj in d_json["seasons"]:
+                    if isinstance(s_obj, dict):
+                        sn = parse_int_fn(s_obj.get("season_number"), -1)
+                        air_d = str(s_obj.get("air_date") or "").strip()
+                        ep_cnt = parse_int_fn(s_obj.get("episode_count"), 0)
+                        if sn >= 0 and air_d and is_aired_fn(air_d, True) and ep_cnt > 0:
+                            parsed_seasons[str(sn)] = {
+                                "air_date": air_d,
+                                "episode_count": ep_cnt,
+                                "rating": round(float(s_obj.get("vote_average") or 0.0), 1),
+                                "poster": f"https://image.tmdb.org/t/p/w500{s_obj['poster_path']}" if s_obj.get("poster_path") else poster_url,
+                            }
+                if parsed_seasons:
+                    seasons_meta = parsed_seasons
+            mins = (d_json.get("episode_run_time") or [0])[0] if is_series and isinstance(d_json.get("episode_run_time"), list) else (d_json.get("runtime") or 0)
+            if int(mins or 0) > 0:
+                runtime_sec = int(mins) * 60
+            picked_path = _pick_best_clearlogo_path(((d_json.get("images") or {}).get("logos")) or [])
+            logo_url = f"https://image.tmdb.org/t/p/w500{picked_path}" if picked_path else ""
+            dirty = True
+    except Exception as exc:
+        log(f"Error obteniendo datos TMDb ({cache_key}): {exc}", xbmc.LOGWARNING)
+
+    result = {
+        "title_es": title_es, "overview": overview_es, "clearlogo": logo_url,
+        "poster": poster_url, "background": bg_url, "rating": rating_val,
+        "year": year_val, "runtime_sec": runtime_sec, "genres": genres_list, "seasons_meta": seasons_meta,
+    }
+    if dirty:
+        with _ARTWORK_CACHE_LOCK:
+            cache = dict(load_artwork_cache())
+            updated = dict(cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {})
+            updated["ts"] = now
+            updated.update(result)
+            cache[cache_key] = updated
+            save_artwork_cache(cache)
+    return result, dirty
+
+
+def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
+    if not isinstance(metas, list) or not metas:
+        return {}
+    enriched_by_idx, to_fetch, now, cache_hits = {}, [], time.time(), 0
+    with _ARTWORK_CACHE_LOCK:
+        cache = load_artwork_cache()
+        for idx, meta in enumerate(metas):
+            if not isinstance(meta, dict):
+                continue
+            is_series = str(meta.get("type") or default_type).strip().lower() in ("series", "tv", "show", "anime", "anime.series")
+            tmdb_id, imdb_id = extract_tmdb_id(meta), extract_imdb_id(meta)
+            if not tmdb_id and imdb_id:
+                mc = cache.get(f"imdb2tmdb:{imdb_id}")
+                if isinstance(mc, dict) and (now - float(mc.get("ts") or 0)) < ARTWORK_CACHE_TTL:
+                    tmdb_id = str(mc.get("tmdb_id") or "").strip()
+            if not tmdb_id and not imdb_id:
+                continue
+            if tmdb_id:
+                entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
+                if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres")):
+                    enriched_by_idx[idx] = {
+                        "title_es": str(entry.get("title_es") or "").strip(),
+                        "overview": str(entry.get("overview") or "").strip(),
+                        "clearlogo": str(entry.get("clearlogo") or "").strip(),
+                        "poster": str(entry.get("poster") or "").strip(),
+                        "background": str(entry.get("background") or "").strip(),
+                        "rating": float(entry.get("rating") or 0.0),
+                        "year": int(entry.get("year") or 0),
+                        "runtime_sec": int(entry.get("runtime_sec") or 0),
+                        "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
+                        "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
+                    }
+                    cache_hits += 1
+                    continue
+            to_fetch.append((idx, tmdb_id, is_series, imdb_id))
+
+    if to_fetch:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as pool:
+            futs = {
+                pool.submit(fetch_tmdb_full_meta, tid, ser, iid, sanitize_plot_fn, is_aired_fn, parse_int_fn): idx
+                for idx, tid, ser, iid in to_fetch
+            }
+            for fut in as_completed(futs):
+                try:
+                    info, _ = fut.result()
+                    if info:
+                        enriched_by_idx[futs[fut]] = info
+                except Exception:
+                    pass
+    diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)}")
+    return enriched_by_idx
+
+
+def fetch_tmdb_summaries_parallel(items_spec, max_workers=10, sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
+    unique_specs, seen = [], set()
+    for tid, ser, iid in items_spec:
+        clean_t = re.sub(r"\D", "", str(tid or ""))
+        clean_i = str(iid or "").strip() if str(iid or "").strip().startswith("tt") else ""
+        if clean_t or clean_i:
+            key = (clean_t or clean_i, bool(ser), clean_t, clean_i)
+            if key not in seen:
+                seen.add(key)
+                unique_specs.append(key)
+    out = {}
+    if not unique_specs:
+        return out
+
+    def _one(k):
+        lookup_k, is_s, t_id, i_id = k
+        info, _ = fetch_tmdb_full_meta(t_id, is_s, i_id, sanitize_plot_fn, is_aired_fn, parse_int_fn)
+        if not info:
+            return (lookup_k, is_s), {}
+        return (lookup_k, is_s), {
+            "title_es": info.get("title_es") or "",
+            "overview": info.get("overview") or "",
+            "poster": info.get("poster") or "",
+            "background": info.get("background") or "",
+            "description": info.get("overview") or "",
+            "year": str(info.get("year") or "") if info.get("year") else "",
+            "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "",
+            "rating": str(info.get("rating") or "") if info.get("rating") else "",
+            "seasons_meta": info.get("seasons_meta") if isinstance(info.get("seasons_meta"), dict) else {},
+        }
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_specs))) as pool:
+        for fut in as_completed([pool.submit(_one, k) for k in unique_specs]):
+            try:
+                out_k, summ = fut.result()
+                if summ:
+                    out[out_k] = summ
+            except Exception:
+                pass
+    return out
