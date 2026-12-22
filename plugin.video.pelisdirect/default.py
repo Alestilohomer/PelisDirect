@@ -170,14 +170,19 @@ def record_provider_failure(source_key, reason=""):
 
 
 def _http_get_with_provider_health(url, source_key, timeout=TIMEOUT, ignore_cooldown=False):
+    t0 = time.time()
     try:
         resp = requests.get(url, timeout=timeout)
         status = int(resp.status_code or 0)
+        dt_ms = int((time.time() - t0) * 1000)
+        diag(f"HTTP GET [{source_key}] -> {status} en {dt_ms} ms: {url}")
         if status == 404:
             return resp, False
         resp.raise_for_status()
         return resp, False
     except Exception as exc:
+        dt_ms = int((time.time() - t0) * 1000)
+        diag(f"HTTP GET ERROR [{source_key}] tras {dt_ms} ms ({exc}): {url}")
         record_provider_failure(source_key, reason=str(exc))
         raise
 
@@ -2405,6 +2410,7 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
                 continue
         if en not in pending_nums:
             pending_nums.append(en)
+    t0 = time.time()
     if pending_nums:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(pending_nums))) as pool:
             futs = {pool.submit(_episode_has_streams_with_cache, cfg, base_id, season_num, en, cache_store, now_ts, EPISODE_CHECK_TIMEOUT): en for en in pending_nums}
@@ -2419,7 +2425,9 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
         with _STREAMS_CACHE_LOCK:
             snapshot = dict(cache_store)
         save_streams_cache(snapshot)
-    return [ep for ep in episodes if results_by_num.get(parse_int_safe(ep.get("episode"), 0), False)]
+    kept = [ep for ep in episodes if results_by_num.get(parse_int_safe(ep.get("episode"), 0), False)]
+    diag(f"filter_episodes s={season_num}: total={len(episodes)} consultados={len(pending_nums)} mostrados={len(kept)} en {int((time.time()-t0)*1000)} ms")
+    return kept
 
 
 def _add_next_page_item(next_url, next_offset):
@@ -2581,10 +2589,13 @@ def open_progress_show_play(cfg, params):
 def list_trakt_progress(cfg, params=None):
     if HANDLE < 0:
         return
+    t0 = time.time()
     offset = max(0, parse_int_safe((params or {}).get("offset") or "0", 0))
+    diag(f"trakt_progress inicio offset={offset}")
     ensure_trakt_db_fresh(cfg, False, False, False)
     data = trakt_fetch_paginated("/sync/watched/shows", cfg, {"extended": "noseasons"}, TRAKT_PAGE_LIMIT)
     if not isinstance(data, list):
+        diag(f"trakt_progress sin datos tras {int((time.time()-t0)*1000)} ms")
         close_handle(succeeded=False)
         return
     db = _load_trakt_db_disk()
@@ -2619,6 +2630,7 @@ def list_trakt_progress(cfg, params=None):
         _add_next_page_item(build_plugin_url({"action": "trakt_progress", "offset": str(offset + PAGE_SIZE)}), offset + PAGE_SIZE)
     xbmcplugin.setContent(HANDLE, "tvshows")
     close_handle(succeeded=True, cache_to_disc=False)
+    diag(f"trakt_progress fin ({len(metas)}/{total_rows}) en {int((time.time()-t0)*1000)} ms")
 
 
 def list_trakt_watchlist(cfg, params):
@@ -2665,9 +2677,11 @@ def list_trakt_watchlist(cfg, params):
 def list_trakt_user_lists(cfg, params):
     if HANDLE < 0:
         return
+    t0 = time.time()
     section = normalize_section_type(params.get("section"))
     user_slug, list_slug = str(params.get("user_slug") or "").strip(), str(params.get("list_slug") or "").strip()
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
+    diag(f"trakt_lists inicio user={user_slug} list={list_slug} section={section} offset={offset}")
     if not user_slug or not list_slug:
         if str(params.get("popular") or "").strip() == "1":
             pop_data = trakt_request("GET", "/lists/popular", cfg, {"limit": "40"}, auth_required=False, notify_missing=False)
@@ -2702,6 +2716,7 @@ def list_trakt_user_lists(cfg, params):
     if not isinstance(items_data, list) and user_slug != "me":
         items_data = trakt_request("GET", f"/users/me/lists/{list_slug}/items", cfg, auth_required=True)
     if not isinstance(items_data, list):
+        diag(f"trakt_lists sin datos {user_slug}/{list_slug} tras {int((time.time()-t0)*1000)} ms")
         close_handle(succeeded=False)
         return
     raw_rows = []
@@ -2734,6 +2749,7 @@ def list_trakt_user_lists(cfg, params):
         _add_next_page_item(build_plugin_url({"action": "trakt_lists", "user_slug": user_slug, "list_slug": list_slug, "section": section, "offset": str(offset + PAGE_SIZE)}), offset + PAGE_SIZE)
     xbmcplugin.setContent(HANDLE, "tvshows" if section == "series" else "movies")
     close_handle(succeeded=True, cache_to_disc=False)
+    diag(f"trakt_lists fin {user_slug}/{list_slug} ({len(metas)}/{total_rows}) en {int((time.time()-t0)*1000)} ms")
 
 
 def get_source_manifest_url(cfg, source):
@@ -2800,6 +2816,7 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis", lim
 def list_catalog_items(cfg, params):
     if HANDLE < 0:
         return
+    t0 = time.time()
     source, media_type, catalog_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("type") or "movie").strip(), str(params.get("id") or "").strip()
     genre_val, skip_str, sort_recent = str(params.get("genre") or "").strip(), str(params.get("skip") or "").strip(), str(params.get("sort_recent") or "").strip() == "1"
     if not catalog_id:
@@ -2815,6 +2832,7 @@ def list_catalog_items(cfg, params):
     current_skip = int(skip_str) if skip_str.isdigit() else 0
     extra_args = {k: v for k, v in (("genre", active_genre), ("skip", current_skip if (supports_skip and current_skip > 0) else None)) if v is not None}
     cat_url = build_catalog_url(get_source_manifest_url(cfg, source), media_type, catalog_id, extra_args)
+    diag(f"catalog inicio [{source}] {media_type}/{catalog_id} skip={current_skip}")
     try:
         resp, _ = _http_get_with_provider_health(cat_url, source, TIMEOUT)
         if resp is None:
@@ -2828,7 +2846,9 @@ def list_catalog_items(cfg, params):
         return
     if cfg.get("show_filter_in_catalogs") and len(genre_options) > 1:
         xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "catalog", "source": source, "type": media_type, "id": catalog_id, "pick_genre": "1"}), xbmcgui.ListItem(label=f"Filtrar por género / categoría ({active_genre or 'Todos'})..."), isFolder=True)
-    metas = _dedupe_metas(payload.get("metas") or [])
+    raw_metas = payload.get("metas") or []
+    metas = _dedupe_metas(raw_metas)
+    diag(f"catalog [{source}] {catalog_id}: raw_metas={len(raw_metas)} dedup={len(metas)}")
     if sort_recent and metas:
         tmdb_tmp = enrich_metas_with_tmdb(metas, media_type)
         metas = [item for _, item in sorted(enumerate(metas), key=lambda p: (int((tmdb_tmp.get(p[0]) or {}).get("year") or 0) or extract_year_value(p[1]), -p[0]), reverse=True)]
@@ -2845,6 +2865,7 @@ def list_catalog_items(cfg, params):
             _add_next_page_item(build_plugin_url({"action": "catalog", "source": source, "type": media_type, "id": catalog_id, "genre": active_genre, "skip": str(next_skip), "sort_recent": "1" if sort_recent else ""}), next_skip)
     xbmcplugin.setContent(HANDLE, "tvshows" if media_type in ("series", "tv", "anime") else "movies")
     close_handle(succeeded=True, cache_to_disc=False)
+    diag(f"catalog fin [{source}] {catalog_id} rendered={rendered_count} en {int((time.time()-t0)*1000)} ms")
 
 
 def _search_single_provider(source_key, manifest_url, section, query):
@@ -2984,7 +3005,9 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     with _SERIES_META_CACHE_LOCK:
         cached_entry = meta_cache.get(cache_key)
         if isinstance(cached_entry, dict) and isinstance(cached_entry.get("meta"), dict) and (now_ts - float(cached_entry.get("ts") or 0.0)) < SERIES_META_CACHE_TTL:
+            diag(f"fetch_series_meta CACHE ({cache_key})")
             return cached_entry["meta"]
+    diag(f"fetch_series_meta inicio RED ({cache_key})")
     bridged_id = bridge_foreign_id_to_pelis(cfg, clean_sid, "series", series_title)
     candidate_ids = [clean_sid] + ([bridged_id] if bridged_id and bridged_id != clean_sid else [])
     types_to_try = (["series"] if meta_type == "series" else [meta_type, "series"])
@@ -3046,6 +3069,7 @@ def list_series_seasons(cfg, params):
     if not series_id:
         close_handle(succeeded=False)
         return
+    diag(f"list_series_seasons inicio ({source}:{series_id})")
     meta = fetch_series_meta(cfg, series_id, source, meta_type, series_title)
     videos = meta.get("videos") if isinstance(meta.get("videos"), list) else []
     tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
