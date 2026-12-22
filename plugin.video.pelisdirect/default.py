@@ -79,6 +79,7 @@ REBORN_ROOT_IDS = {
 }
 
 _ARTWORK_CACHE_MEM = None
+_ARTWORK_CACHE_LOCK = threading.Lock()
 _SERIES_META_CACHE_MEM = None
 _SERIES_META_CACHE_LOCK = threading.Lock()
 _STREAMS_CACHE_MEM = None
@@ -180,7 +181,7 @@ def load_provider_health(force_reload=False):
 def save_provider_health(health_dict):
     global _PROVIDER_HEALTH_MEM
     with _PROVIDER_HEALTH_LOCK:
-        clean = health_dict if isinstance(health_dict, dict) else {}
+        clean = dict(health_dict) if isinstance(health_dict, dict) else {}
         _PROVIDER_HEALTH_MEM = clean
         _atomic_write_json(PROVIDER_HEALTH_PATH, clean)
 
@@ -619,7 +620,7 @@ def _resolve_cached_imdb_tmdb_aliases(imdb_id="", tmdb_id="", title=""):
 
     meta_cache = load_series_meta_cache()
     if isinstance(meta_cache, dict):
-        for entry in meta_cache.values():
+        for entry in list(meta_cache.values()):
             if not isinstance(entry, dict) or not isinstance(entry.get("meta"), dict):
                 continue
             m = entry["meta"]
@@ -694,7 +695,7 @@ def _save_trakt_db_disk(db_obj):
         if isinstance(db_obj, dict):
             clean.update(db_obj)
         _TRAKT_DB_MEM = clean
-        _atomic_write_json(TRAKT_DB_PATH, clean)
+        _atomic_write_json(TRAKT_DB_PATH, dict(clean))
 
 
 def _fetch_single_show_progress_remote(cfg, lookup_id):
@@ -1329,7 +1330,7 @@ def parse_media_identifiers(media_id="", media_type="movie", title="", season=""
 
 def _get_cached_aired_episodes_for_show(ids, title="", season_filter=0):
     imdb, tmdb, t_key = str((ids or {}).get("imdb") or "").strip(), re.sub(r"\D", "", str((ids or {}).get("tmdb") or "")), normalize_title_key(title)
-    matched_meta = next((e["meta"] for e in (load_series_meta_cache() or {}).values() if isinstance(e, dict) and isinstance(e.get("meta"), dict) and ((imdb and extract_imdb_id(e["meta"]) == imdb) or (tmdb and extract_tmdb_id(e["meta"]) == tmdb) or (t_key and normalize_title_key(e["meta"].get("name") or e["meta"].get("title") or "") == t_key))), None)
+    matched_meta = next((e["meta"] for e in list((load_series_meta_cache() or {}).values()) if isinstance(e, dict) and isinstance(e.get("meta"), dict) and ((imdb and extract_imdb_id(e["meta"]) == imdb) or (tmdb and extract_tmdb_id(e["meta"]) == tmdb) or (t_key and normalize_title_key(e["meta"].get("name") or e["meta"].get("title") or "") == t_key))), None)
     if not isinstance(matched_meta, dict):
         return {}
     by_season = {}
@@ -1693,8 +1694,9 @@ def load_series_meta_cache():
 def save_series_meta_cache(cache_dict):
     global _SERIES_META_CACHE_MEM
     with _SERIES_META_CACHE_LOCK:
-        _SERIES_META_CACHE_MEM = cache_dict if isinstance(cache_dict, dict) else {}
-        _atomic_write_json(SERIES_META_CACHE_PATH, _SERIES_META_CACHE_MEM)
+        clean = dict(cache_dict) if isinstance(cache_dict, dict) else {}
+        _SERIES_META_CACHE_MEM = clean
+        _atomic_write_json(SERIES_META_CACHE_PATH, dict(clean))
 
 
 def load_streams_cache():
@@ -1718,31 +1720,35 @@ def load_streams_cache():
 def save_streams_cache(cache_dict):
     global _STREAMS_CACHE_MEM
     with _STREAMS_CACHE_LOCK:
-        _STREAMS_CACHE_MEM = cache_dict if isinstance(cache_dict, dict) else {}
-        _atomic_write_json(STREAMS_CACHE_PATH, _STREAMS_CACHE_MEM)
+        clean = dict(cache_dict) if isinstance(cache_dict, dict) else {}
+        _STREAMS_CACHE_MEM = clean
+        _atomic_write_json(STREAMS_CACHE_PATH, dict(clean))
 
 
 def load_artwork_cache():
     global _ARTWORK_CACHE_MEM
-    if isinstance(_ARTWORK_CACHE_MEM, dict):
+    with _ARTWORK_CACHE_LOCK:
+        if isinstance(_ARTWORK_CACHE_MEM, dict):
+            return _ARTWORK_CACHE_MEM
+        if os.path.exists(ARTWORK_CACHE_PATH):
+            try:
+                with open(ARTWORK_CACHE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _ARTWORK_CACHE_MEM = data
+                    return _ARTWORK_CACHE_MEM
+            except Exception:
+                pass
+        _ARTWORK_CACHE_MEM = {}
         return _ARTWORK_CACHE_MEM
-    if os.path.exists(ARTWORK_CACHE_PATH):
-        try:
-            with open(ARTWORK_CACHE_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                _ARTWORK_CACHE_MEM = data
-                return _ARTWORK_CACHE_MEM
-        except Exception:
-            pass
-    _ARTWORK_CACHE_MEM = {}
-    return _ARTWORK_CACHE_MEM
 
 
 def save_artwork_cache(cache_dict):
     global _ARTWORK_CACHE_MEM
-    _ARTWORK_CACHE_MEM = cache_dict if isinstance(cache_dict, dict) else {}
-    _atomic_write_json(ARTWORK_CACHE_PATH, _ARTWORK_CACHE_MEM)
+    with _ARTWORK_CACHE_LOCK:
+        clean = dict(cache_dict) if isinstance(cache_dict, dict) else {}
+        _ARTWORK_CACHE_MEM = clean
+        _atomic_write_json(ARTWORK_CACHE_PATH, dict(clean))
 
 
 def extract_tmdb_id(meta_obj):
@@ -1778,9 +1784,10 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
     if not clean_imdb.startswith("tt"):
         return ""
     cache, now = load_artwork_cache(), time.time()
-    cached = cache.get(f"imdb2tmdb:{clean_imdb}")
-    if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
-        return str(cached.get("tmdb_id") or "").strip()
+    with _ARTWORK_CACHE_LOCK:
+        cached = cache.get(f"imdb2tmdb:{clean_imdb}")
+        if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
+            return str(cached.get("tmdb_id") or "").strip()
     found_id = ""
     try:
         resp = requests.get(f"https://api.themoviedb.org/3/find/{clean_imdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"}, timeout=3.5)
@@ -1791,8 +1798,10 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
                 found_id = str(bucket[0]["id"]).strip()
     except Exception:
         pass
-    cache[f"imdb2tmdb:{clean_imdb}"] = {"ts": now, "tmdb_id": found_id}
-    save_artwork_cache(cache)
+    with _ARTWORK_CACHE_LOCK:
+        cache[f"imdb2tmdb:{clean_imdb}"] = {"ts": now, "tmdb_id": found_id}
+        snapshot = dict(cache)
+    save_artwork_cache(snapshot)
     return found_id
 
 
@@ -1830,7 +1839,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
         return {}, resolved_from_imdb
     cache, ep_type, now = load_artwork_cache(), "tv" if is_series else "movie", time.time()
     cache_key = f"{ep_type}:{clean_id}"
-    entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
+    with _ARTWORK_CACHE_LOCK:
+        entry = dict(cache.get(cache_key)) if isinstance(cache.get(cache_key), dict) else {}
     has_full = all(k in entry for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres"))
     if entry and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and has_full:
         logo_c = str(entry.get("clearlogo") or "").strip()
@@ -1888,7 +1898,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
         if imdb_id:
             updated["imdb_id"] = imdb_id
         updated.update(result)
-        cache[cache_key] = updated
+        with _ARTWORK_CACHE_LOCK:
+            cache[cache_key] = updated
     return result, dirty
 
 
@@ -1901,19 +1912,20 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
             continue
         is_series = str(meta.get("type") or default_type).strip().lower() in ("series", "tv", "show", "anime", "anime.series")
         tmdb_id, imdb_id = extract_tmdb_id(meta), extract_imdb_id(meta)
-        if not tmdb_id and imdb_id:
-            mc = cache.get(f"imdb2tmdb:{imdb_id}")
-            if isinstance(mc, dict) and (now - float(mc.get("ts") or 0)) < ARTWORK_CACHE_TTL:
-                tmdb_id = str(mc.get("tmdb_id") or "").strip()
-        if not tmdb_id and not imdb_id:
-            continue
-        if tmdb_id:
-            entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
-            if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres")):
-                logo_c = str(entry.get("clearlogo") or "").strip()
-                enriched_by_idx[idx] = {"title_es": str(entry.get("title_es") or "").strip(), "overview": str(entry.get("overview") or "").strip(), "clearlogo": logo_c, "clearart": str(entry.get("clearart") or logo_c).strip(), "poster": str(entry.get("poster") or "").strip(), "background": str(entry.get("background") or "").strip(), "rating": parse_float_safe(entry.get("rating"), 0.0), "year": int(entry.get("year") or 0), "runtime_sec": int(entry.get("runtime_sec") or 0), "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [], "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}}
-                cache_hits += 1
+        with _ARTWORK_CACHE_LOCK:
+            if not tmdb_id and imdb_id:
+                mc = cache.get(f"imdb2tmdb:{imdb_id}")
+                if isinstance(mc, dict) and (now - float(mc.get("ts") or 0)) < ARTWORK_CACHE_TTL:
+                    tmdb_id = str(mc.get("tmdb_id") or "").strip()
+            if not tmdb_id and not imdb_id:
                 continue
+            if tmdb_id:
+                entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
+                if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres")):
+                    logo_c = str(entry.get("clearlogo") or "").strip()
+                    enriched_by_idx[idx] = {"title_es": str(entry.get("title_es") or "").strip(), "overview": str(entry.get("overview") or "").strip(), "clearlogo": logo_c, "clearart": str(entry.get("clearart") or logo_c).strip(), "poster": str(entry.get("poster") or "").strip(), "background": str(entry.get("background") or "").strip(), "rating": parse_float_safe(entry.get("rating"), 0.0), "year": int(entry.get("year") or 0), "runtime_sec": int(entry.get("runtime_sec") or 0), "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [], "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}}
+                    cache_hits += 1
+                    continue
         to_fetch.append((idx, tmdb_id, is_series, imdb_id))
     if to_fetch:
         cache_dirty = False
@@ -1928,7 +1940,9 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
                 except Exception:
                     pass
         if cache_dirty:
-            save_artwork_cache(cache)
+            with _ARTWORK_CACHE_LOCK:
+                snapshot = dict(cache)
+            save_artwork_cache(snapshot)
     diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)}")
     return enriched_by_idx
 
@@ -1968,7 +1982,7 @@ def load_cache_store():
 
 
 def save_cache_store(store):
-    _atomic_write_json(MANIFEST_CACHE_PATH, store if isinstance(store, dict) else {})
+    _atomic_write_json(MANIFEST_CACHE_PATH, dict(store) if isinstance(store, dict) else {})
 
 
 def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
@@ -2396,7 +2410,9 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
             except Exception:
                 pass
     if any_dirty:
-        save_artwork_cache(load_artwork_cache())
+        with _ARTWORK_CACHE_LOCK:
+            snapshot = dict(load_artwork_cache())
+        save_artwork_cache(snapshot)
     return out
 
 
@@ -2436,7 +2452,8 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
         if en <= 0 or en in watched_nums:
             results_by_num[en] = True
             continue
-        entry = cache_store.get(f"{clean_val(base_id)}:{season_num}:{en}")
+        with _STREAMS_CACHE_LOCK:
+            entry = cache_store.get(f"{clean_val(base_id)}:{season_num}:{en}")
         if isinstance(entry, dict) and (now_ts - float(entry.get("ts") or 0.0)) < (STREAM_FOUND_TTL if entry.get("has") else STREAM_EMPTY_TTL):
             results_by_num[en] = bool(entry.get("has"))
             continue
@@ -2453,7 +2470,9 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
                 except Exception:
                     results_by_num[futs[fut]] = False
     if dirty:
-        save_streams_cache(cache_store)
+        with _STREAMS_CACHE_LOCK:
+            snapshot = dict(cache_store)
+        save_streams_cache(snapshot)
     return [ep for ep in episodes if results_by_num.get(parse_int_safe(ep.get("episode"), 0), False)]
 
 
@@ -2540,6 +2559,12 @@ def _find_target_episode_for_progress_show(cfg, series_id, title="", source="pel
     }
 
 
+def _redirect_to_seasons_replace(seasons_url):
+    if HANDLE >= 0:
+        close_handle(succeeded=False)
+    xbmc.executebuiltin(f"Container.Update({seasons_url},replace)")
+
+
 def open_progress_show_play(cfg, params):
     source = str(params.get("source") or "pelis").strip().lower()
     meta_type = str(params.get("meta_type") or "series").strip().lower()
@@ -2562,9 +2587,7 @@ def open_progress_show_play(cfg, params):
 
     ep_info = _find_target_episode_for_progress_show(cfg, series_id, title, source, meta_type)
     if not ep_info:
-        if HANDLE >= 0:
-            close_handle(succeeded=False)
-        xbmc.executebuiltin(f"Container.Update({seasons_url})")
+        _redirect_to_seasons_replace(seasons_url)
         return
 
     eff_poster = poster or ep_info.get("poster") or ""
@@ -2574,24 +2597,18 @@ def open_progress_show_play(cfg, params):
     raw_streams = _collect_raw_streams_for_target(cfg, "series", ep_info["media_id"], ep_info["media_id"], str(ep_info["season"]), str(ep_info["episode"]))
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces; abriendo temporadas", xbmcgui.NOTIFICATION_INFO)
-        if HANDLE >= 0:
-            close_handle(succeeded=False)
-        xbmc.executebuiltin(f"Container.Update({seasons_url})")
+        _redirect_to_seasons_replace(seasons_url)
         return
 
     streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
     idx = xbmcgui.Dialog().select(f"Selecciona enlace: {ep_info['title']}", [format_stream_label(s) for s in streams])
     if idx < 0:
-        if HANDLE >= 0:
-            close_handle(succeeded=False)
-        xbmc.executebuiltin(f"Container.Update({seasons_url})")
+        _redirect_to_seasons_replace(seasons_url)
         return
 
     final_url = resolve_stream_target(streams[idx], cfg.get("ad_apikey") or "", bool(cfg.get("resolve_unrestricted")))
     if not final_url:
-        if HANDLE >= 0:
-            close_handle(succeeded=False)
-        xbmc.executebuiltin(f"Container.Update({seasons_url})")
+        _redirect_to_seasons_replace(seasons_url)
         return
 
     item = xbmcgui.ListItem(label=ep_info["title"], path=final_url)
@@ -2820,8 +2837,10 @@ def render_metas_directory(cfg, metas, default_type="movie", source="pelis", lim
         if is_series:
             apply_episode_counts_to_listitem(li, show_watched_eps, show_total_eps)
             add_trakt_context_menu(li, extract_pelis_compatible_id(meta, item_id), "series", base_title)
-            next_action = "progress_play" if progress_direct_play else "seasons"
-            xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": next_action, "source": source, "meta_type": item_type, "series_id": item_id, "title": base_title, "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=True)
+            if progress_direct_play:
+                xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "progress_play", "source": source, "meta_type": item_type, "series_id": item_id, "title": base_title, "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=False)
+            else:
+                xbmcplugin.addDirectoryItem(HANDLE, build_plugin_url({"action": "seasons", "source": source, "meta_type": item_type, "series_id": item_id, "title": base_title, "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=True)
         else:
             add_trakt_context_menu(li, extract_pelis_compatible_id(meta, item_id), "movie", base_title)
             li.setProperty("IsPlayable", "true")
@@ -3018,9 +3037,10 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
         return {}
     t0, cache_key, now_ts = time.time(), f"{source}:{meta_type}:{clean_sid}", time.time()
     meta_cache = load_series_meta_cache()
-    cached_entry = meta_cache.get(cache_key)
-    if isinstance(cached_entry, dict) and isinstance(cached_entry.get("meta"), dict) and (now_ts - float(cached_entry.get("ts") or 0.0)) < SERIES_META_CACHE_TTL:
-        return cached_entry["meta"]
+    with _SERIES_META_CACHE_LOCK:
+        cached_entry = meta_cache.get(cache_key)
+        if isinstance(cached_entry, dict) and isinstance(cached_entry.get("meta"), dict) and (now_ts - float(cached_entry.get("ts") or 0.0)) < SERIES_META_CACHE_TTL:
+            return cached_entry["meta"]
     bridged_id = bridge_foreign_id_to_pelis(cfg, clean_sid, "series", series_title)
     candidate_ids = [clean_sid] + ([bridged_id] if bridged_id and bridged_id != clean_sid else [])
     types_to_try = (["series"] if meta_type == "series" else [meta_type, "series"])
@@ -3063,8 +3083,10 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
             final_meta = dict(base_meta)
             final_meta["videos"] = _merge_provider_and_tmdb_videos(base_meta.get("videos") or [], tmdb_vids)
     if final_meta:
-        meta_cache[cache_key] = {"ts": now_ts, "meta": final_meta}
-        save_series_meta_cache(meta_cache)
+        with _SERIES_META_CACHE_LOCK:
+            meta_cache[cache_key] = {"ts": now_ts, "meta": final_meta}
+            snapshot = dict(meta_cache)
+        save_series_meta_cache(snapshot)
     diag(f"fetch_series_meta RED ({cache_key}) en {int((time.time()-t0)*1000)} ms")
     return final_meta
 
@@ -3086,7 +3108,9 @@ def list_series_seasons(cfg, params):
     if tmdb_id or imdb_id:
         tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, True, imdb_id)
         if dirty:
-            save_artwork_cache(load_artwork_cache())
+            with _ARTWORK_CACHE_LOCK:
+                snapshot = dict(load_artwork_cache())
+            save_artwork_cache(snapshot)
     series_title_es, orig_show_title = str(tmdb_full.get("title_es") or "").strip() or series_title, str(meta.get("name") or series_title).strip()
     show_plot = sanitize_plot_text(tmdb_full.get("overview") or meta.get("description") or meta.get("overview") or "")
     poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
@@ -3174,7 +3198,9 @@ def list_season_episodes(cfg, params):
     if tmdb_id or imdb_id:
         tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, True, imdb_id)
         if dirty:
-            save_artwork_cache(load_artwork_cache())
+            with _ARTWORK_CACHE_LOCK:
+                snapshot = dict(load_artwork_cache())
+            save_artwork_cache(snapshot)
     series_title_es, orig_show_title = str(tmdb_full.get("title_es") or "").strip() or series_title, str(meta.get("name") or series_title).strip()
     poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
     background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
@@ -3206,10 +3232,13 @@ def list_season_episodes(cfg, params):
         duration_sec = extract_duration_seconds(ep) or default_ep_duration
         ep_rating = parse_float_safe(ep.get("rating"), 0.0)
         ep_plot = sanitize_plot_text(ep.get("overview") or tmdb_full.get("overview") or meta.get("description") or "")
+        air_date = str(ep.get("released") or ep.get("firstAired") or ep.get("air_date") or "").strip()[:10]
         ep_resume = get_trakt_resume_info(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, True, target_season, en, duration_sec)
         ep_watched = bool(watched_by_ep_num.get(en, False)) and not ep_resume
         display_label = f"{target_season}x{en:02d} - {raw_title}" if en > 0 else raw_title
-        li = xbmcgui.ListItem(label=display_label)
+        li = xbmcgui.ListItem(label=display_label, label2=air_date)
+        if air_date:
+            li.setLabel2(air_date)
         li.setProperty("IsPlayable", "true")
         info_tag = li.getVideoInfoTag()
         info_tag.setTitle(display_label)
@@ -3223,6 +3252,14 @@ def list_season_episodes(cfg, params):
             info_tag.setRating(ep_rating)
         if duration_sec > 0:
             info_tag.setDuration(duration_sec)
+        if air_date:
+            try:
+                info_tag.setFirstAired(air_date)
+            except Exception:
+                pass
+            yr = parse_int_safe(air_date[:4], 0)
+            if yr > 1900:
+                info_tag.setYear(yr)
         if ep_resume:
             pct, tot_sec = float(ep_resume["progress"]), float(duration_sec or ep_resume.get("total_sec") or 2700.0)
             try:
@@ -3417,7 +3454,8 @@ def _hydrate_playback_artwork_and_meta(cfg, media_id, is_series, title, year_str
     cache = load_artwork_cache()
     now = time.time()
     cache_key = f"{'tv' if is_series else 'movie'}:{tmdb_id}" if tmdb_id else ""
-    entry = cache.get(cache_key) if (cache_key and isinstance(cache.get(cache_key), dict)) else {}
+    with _ARTWORK_CACHE_LOCK:
+        entry = dict(cache.get(cache_key)) if (cache_key and isinstance(cache.get(cache_key), dict)) else {}
     has_cached = bool(entry) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL
 
     if has_cached:
@@ -3433,7 +3471,9 @@ def _hydrate_playback_artwork_and_meta(cfg, media_id, is_series, title, year_str
     elif tmdb_id or imdb_id:
         t_meta, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=is_series, imdb_id=imdb_id)
         if dirty:
-            save_artwork_cache(load_artwork_cache())
+            with _ARTWORK_CACHE_LOCK:
+                snapshot = dict(load_artwork_cache())
+            save_artwork_cache(snapshot)
         if isinstance(t_meta, dict) and t_meta:
             poster = poster or str(t_meta.get("poster") or "").strip()
             background = background or str(t_meta.get("background") or "").strip()
