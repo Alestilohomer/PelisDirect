@@ -368,6 +368,10 @@ def save_config(cfg):
         "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
         "filter_empty_episodes": bool(cfg.get("filter_empty_episodes", True)),
     }
+    if str(cfg.get("trakt_client_id") or "").strip():
+        clean_cfg["trakt_client_id"] = str(cfg.get("trakt_client_id") or "").strip()
+    if str(cfg.get("trakt_client_secret") or "").strip():
+        clean_cfg["trakt_client_secret"] = str(cfg.get("trakt_client_secret") or "").strip()
     return _atomic_write_json(CONFIG_PATH, clean_cfg)
 
 
@@ -1824,7 +1828,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     return result, dirty
 
 
-def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12):
+def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=8):
     if not isinstance(metas, list) or not metas:
         return {}
     enriched_by_idx, to_fetch, cache, now, cache_hits = {}, [], load_artwork_cache(), time.time(), 0
@@ -1877,7 +1881,8 @@ def configure_dialog(prompt_if_missing=False):
         return None
     new_reborn_url = dialog.input("URL del manifest.json de Reborn (opcional)", defaultt=cfg["reborn_manifest_url"], type=xbmcgui.INPUT_ALPHANUM)
     cfg["manifest_url"] = str(new_pelis_url or cfg["manifest_url"]).strip()
-    cfg["reborn_manifest_url"] = str(new_reborn_url if new_reborn_url is False else cfg["reborn_manifest_url"]).strip()
+    if new_reborn_url is not False:
+        cfg["reborn_manifest_url"] = str(new_reborn_url).strip()
     if save_config(cfg):
         clear_manifest_cache()
         notify(ADDON_NAME, "Configuración guardada en config.json", xbmcgui.NOTIFICATION_INFO)
@@ -2301,7 +2306,8 @@ def extract_best_trakt_id(ids_obj):
     return ""
 
 
-def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
+def fetch_tmdb_summaries_parallel(items_spec, max_workers=8):
+    t0 = time.time()
     unique_specs, seen = [], set()
     for tid, ser, iid in items_spec:
         clean_t, clean_i = re.sub(r"\D", "", str(tid or "")), (str(iid or "").strip() if str(iid or "").strip().startswith("tt") else "")
@@ -2334,6 +2340,7 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
         with _ARTWORK_CACHE_LOCK:
             snapshot = dict(load_artwork_cache())
         save_artwork_cache(snapshot)
+    diag(f"fetch_tmdb_summaries_parallel: {len(out)}/{len(unique_specs)} en {int((time.time()-t0)*1000)} ms")
     return out
 
 
@@ -2753,13 +2760,17 @@ def list_trakt_user_lists(cfg, params):
 
 
 def get_source_manifest_url(cfg, source):
-    return cfg["reborn_manifest_url"] if (source == "reborn" and cfg.get("reborn_manifest_url")) else cfg["manifest_url"]
+    if source == "reborn":
+        return str(cfg.get("reborn_manifest_url") or "").strip()
+    return str(cfg.get("manifest_url") or "").strip()
 
 
 def get_source_manifest(cfg, source):
-    if source == "reborn" and cfg.get("reborn_manifest_url"):
-        return fetch_manifest(cfg["reborn_manifest_url"], "reborn")[0]
-    return fetch_manifest(cfg["manifest_url"], "pelis")[0]
+    if source == "reborn":
+        url = str(cfg.get("reborn_manifest_url") or "").strip()
+        return fetch_manifest(url, "reborn")[0] if url else {}
+    url = str(cfg.get("manifest_url") or "").strip()
+    return fetch_manifest(url, "pelis")[0] if url else {}
 
 
 def render_metas_directory(cfg, metas, default_type="movie", source="pelis", limit=None, progress_direct_play=False):
@@ -2822,6 +2833,11 @@ def list_catalog_items(cfg, params):
     if not catalog_id:
         close_handle(succeeded=False)
         return
+    source_url = get_source_manifest_url(cfg, source)
+    if not source_url:
+        diag(f"catalog omitido [{source}] {catalog_id}: sin manifest_url configurada")
+        close_handle(succeeded=False)
+        return
     cat_def = get_catalog_definition(get_source_manifest(cfg, source), media_type, catalog_id)
     genre_options, default_genre, supports_skip = get_catalog_extra_info(cat_def)
     if str(params.get("pick_genre") or "") == "1" and genre_options:
@@ -2831,7 +2847,7 @@ def list_catalog_items(cfg, params):
     active_genre = genre_val or default_genre
     current_skip = int(skip_str) if skip_str.isdigit() else 0
     extra_args = {k: v for k, v in (("genre", active_genre), ("skip", current_skip if (supports_skip and current_skip > 0) else None)) if v is not None}
-    cat_url = build_catalog_url(get_source_manifest_url(cfg, source), media_type, catalog_id, extra_args)
+    cat_url = build_catalog_url(source_url, media_type, catalog_id, extra_args)
     diag(f"catalog inicio [{source}] {media_type}/{catalog_id} skip={current_skip}")
     try:
         resp, _ = _http_get_with_provider_health(cat_url, source, TIMEOUT)
