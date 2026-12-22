@@ -6,6 +6,7 @@ import urllib.parse
 import requests
 from requests.adapters import HTTPAdapter
 import xbmc
+import xbmcaddon
 import xbmcgui
 import xbmcplugin
 import xbmcvfs
@@ -145,6 +146,33 @@ def atomic_write_json(target_path, data):
                 pass
 
 
+def sync_from_kodi_settings(cfg):
+    """Sincroniza valores no vacíos de settings.xml hacia config.json."""
+    try:
+        addon = xbmcaddon.Addon(ADDON_ID)
+    except Exception:
+        return cfg, False
+
+    updated = dict(cfg)
+    changed = False
+
+    for key in ("manifest_url", "reborn_manifest_url", "ad_apikey"):
+        val = str(addon.getSetting(key) or "").strip()
+        if val and val != str(updated.get(key) or "").strip():
+            updated[key] = val
+            changed = True
+
+    for key, default_bool in (("resolve_unrestricted", False), ("show_filter_in_catalogs", False), ("filter_empty_episodes", True)):
+        raw = str(addon.getSetting(key) or "").strip().lower()
+        if raw in ("true", "false"):
+            val_bool = raw == "true"
+            if val_bool != bool(updated.get(key, default_bool)):
+                updated[key] = val_bool
+                changed = True
+
+    return updated, changed
+
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     if os.path.exists(CONFIG_PATH):
@@ -163,6 +191,10 @@ def load_config():
                         cfg[k] = str(data.get(k)).strip()
         except Exception as exc:
             log(f"Error leyendo config.json: {exc}", xbmc.LOGWARNING)
+
+    cfg, changed = sync_from_kodi_settings(cfg)
+    if changed:
+        save_config(cfg)
     return cfg
 
 
