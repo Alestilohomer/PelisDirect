@@ -43,6 +43,8 @@ TRAKT_MAX_PAGES = 200
 DEFAULT_TRAKT_CLIENT_ID = "GpkelFtGwC1LNyBZuQY6egILzJQg4h3uTdOKuubNOn4"
 
 TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
+TMDB_CONNECT_TIMEOUT = 2.0
+TMDB_READ_TIMEOUT = 3.5
 
 DATA_DIR = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}/")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -171,8 +173,9 @@ def record_provider_failure(source_key, reason=""):
 
 def _http_get_with_provider_health(url, source_key, timeout=TIMEOUT, ignore_cooldown=False):
     t0 = time.time()
+    req_timeout = timeout if isinstance(timeout, tuple) else (min(3.0, float(timeout)), float(timeout))
     try:
-        resp = requests.get(url, timeout=timeout)
+        resp = requests.get(url, timeout=req_timeout)
         status = int(resp.status_code or 0)
         dt_ms = int((time.time() - t0) * 1000)
         diag(f"HTTP GET [{source_key}] -> {status} en {dt_ms} ms: {url}")
@@ -425,7 +428,7 @@ def refresh_trakt_token_if_needed(cfg, auth):
             f"{TRAKT_API_URL}/oauth/token",
             json=body,
             headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id},
-            timeout=15,
+            timeout=(3.0, 10.0),
         )
         if resp.ok:
             new_data = resp.json()
@@ -465,7 +468,7 @@ def trakt_request_with_headers(method, path, cfg, params=None, payload=None, aut
     t0 = time.time()
     try:
         resp = requests.request(
-            method=method.upper(), url=url, headers=headers, params=params, json=payload, timeout=timeout_sec,
+            method=method.upper(), url=url, headers=headers, params=params, json=payload, timeout=(2.5, float(timeout_sec)),
         )
         dt_ms = int((time.time() - t0) * 1000)
         resp.raise_for_status()
@@ -779,7 +782,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 if progress is not None:
                     progress.update(min(96, 55 + int((done_t / max(total_t, 1)) * 40)), f"Sincronizando episodios ({done_t}/{total_t})...")
                 try:
-                    p_res = fut.result()
+                    p_res = fut.result(timeout=6.0)
                     if isinstance(p_res, dict):
                         bks = fut_map[fut]
                         for bk in bks:
@@ -1180,7 +1183,7 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
 def authorize_trakt_dialog(cfg):
     client_id, client_secret = get_effective_trakt_client_id(cfg), str((cfg or {}).get("trakt_client_secret") or "").strip()
     try:
-        resp = requests.post(f"{TRAKT_API_URL}/oauth/device/code", json={"client_id": client_id}, headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id}, timeout=15)
+        resp = requests.post(f"{TRAKT_API_URL}/oauth/device/code", json={"client_id": client_id}, headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id}, timeout=(3.0, 12.0))
         resp.raise_for_status()
         code_data = resp.json()
     except Exception as exc:
@@ -1202,7 +1205,7 @@ def authorize_trakt_dialog(cfg):
         xbmc.sleep(interval * 1000)
         body = {"code": device_code, "client_id": client_id, **({"client_secret": client_secret} if client_secret else {})}
         try:
-            tok_resp = requests.post(f"{TRAKT_API_URL}/oauth/device/token", json=body, headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id}, timeout=15)
+            tok_resp = requests.post(f"{TRAKT_API_URL}/oauth/device/token", json=body, headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id}, timeout=(3.0, 12.0))
             if tok_resp.status_code == 200:
                 token_json = tok_resp.json()
                 if isinstance(token_json, dict) and token_json.get("access_token"):
@@ -1461,7 +1464,7 @@ def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="
         with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
             for fut in as_completed([pool.submit(fetch_streams_from_endpoint, *ep) for ep in endpoints]):
                 try:
-                    raw_streams.extend(fut.result() or [])
+                    raw_streams.extend(fut.result(timeout=TIMEOUT) or [])
                 except Exception:
                     pass
     return raw_streams
@@ -1715,7 +1718,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
             return str(cached.get("tmdb_id") or "").strip()
     found_id = ""
     try:
-        resp = requests.get(f"https://api.themoviedb.org/3/find/{clean_imdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"}, timeout=3.5)
+        resp = requests.get(f"https://api.themoviedb.org/3/find/{clean_imdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"}, timeout=(TMDB_CONNECT_TIMEOUT, 3.0))
         if resp.ok:
             data = resp.json()
             bucket = (data.get("tv_results" if is_series else "movie_results") or []) or ((data.get("movie_results") or []) + (data.get("tv_results") or []))
@@ -1779,10 +1782,14 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     seasons_meta = entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}
     dirty = resolved_from_imdb
     try:
-        resp_d = requests.get(f"https://api.themoviedb.org/3/{ep_type}/{clean_id}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "images", "include_image_language": "es-ES,es,en,null"}, timeout=4.0)
+        resp_d = requests.get(
+            f"https://api.themoviedb.org/3/{ep_type}/{clean_id}",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "images", "include_image_language": "es-ES,es,en,null"},
+            timeout=(TMDB_CONNECT_TIMEOUT, TMDB_READ_TIMEOUT),
+        )
         if resp_d.ok:
             d_json = resp_d.json()
-            title_es = str(d_json.get("name") if is_series else d_json.get("title") or d_json.get("title") or d_json.get("name") or title_es).strip()
+            title_es = str(d_json.get("name") if is_series else d_json.get("title") or d_json.get("name") or title_es).strip()
             raw_ov = sanitize_plot_text(d_json.get("overview") or "")
             if raw_ov:
                 overview_es = raw_ov
@@ -1828,9 +1835,10 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
     return result, dirty
 
 
-def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=8):
+def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=6):
     if not isinstance(metas, list) or not metas:
         return {}
+    t0 = time.time()
     enriched_by_idx, to_fetch, cache, now, cache_hits = {}, [], load_artwork_cache(), time.time(), 0
     for idx, meta in enumerate(metas):
         if not isinstance(meta, dict):
@@ -1854,21 +1862,26 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=8):
         to_fetch.append((idx, tmdb_id, is_series, imdb_id))
     if to_fetch:
         cache_dirty = False
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch)))
+        try:
             futs = {pool.submit(fetch_tmdb_full_meta, tid, ser, iid): idx for idx, tid, ser, iid in to_fetch}
-            for fut in as_completed(futs):
+            for fut in as_completed(futs, timeout=14.0):
                 try:
-                    info, dirty = fut.result()
+                    info, dirty = fut.result(timeout=4.5)
                     cache_dirty = cache_dirty or dirty
                     if info:
                         enriched_by_idx[futs[fut]] = info
                 except Exception:
                     pass
+        except Exception:
+            pass
+        finally:
+            pool.shutdown(wait=False)
         if cache_dirty:
             with _ARTWORK_CACHE_LOCK:
                 snapshot = dict(cache)
             save_artwork_cache(snapshot)
-    diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)}")
+    diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)} en {int((time.time()-t0)*1000)} ms")
     return enriched_by_idx
 
 
@@ -2306,7 +2319,7 @@ def extract_best_trakt_id(ids_obj):
     return ""
 
 
-def fetch_tmdb_summaries_parallel(items_spec, max_workers=8):
+def fetch_tmdb_summaries_parallel(items_spec, max_workers=6):
     t0 = time.time()
     unique_specs, seen = [], set()
     for tid, ser, iid in items_spec:
@@ -2319,6 +2332,7 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=8):
     out, any_dirty = {}, False
     if not unique_specs:
         return out
+    diag(f"fetch_tmdb_summaries_parallel inicio ({len(unique_specs)} items)")
 
     def _one(k):
         lookup_k, is_s, t_id, i_id = k
@@ -2327,15 +2341,21 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=8):
             return (lookup_k, is_s), {}, dirty
         return (lookup_k, is_s), {"title_es": info.get("title_es") or "", "overview": info.get("overview") or "", "poster": info.get("poster") or "", "background": info.get("background") or "", "description": info.get("overview") or "", "year": str(info.get("year") or "") if info.get("year") else "", "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "", "rating": str(info.get("rating") or "") if info.get("rating") else "", "seasons_meta": info.get("seasons_meta") if isinstance(info.get("seasons_meta"), dict) else {}}, dirty
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_specs))) as pool:
-        for fut in as_completed([pool.submit(_one, k) for k in unique_specs]):
+    pool = ThreadPoolExecutor(max_workers=min(max_workers, len(unique_specs)))
+    try:
+        futs = [pool.submit(_one, k) for k in unique_specs]
+        for fut in as_completed(futs, timeout=14.0):
             try:
-                out_k, summ, d_flag = fut.result()
+                out_k, summ, d_flag = fut.result(timeout=4.5)
                 any_dirty = any_dirty or d_flag
                 if summ:
                     out[out_k] = summ
             except Exception:
                 pass
+    except Exception:
+        pass
+    finally:
+        pool.shutdown(wait=False)
     if any_dirty:
         with _ARTWORK_CACHE_LOCK:
             snapshot = dict(load_artwork_cache())
@@ -2346,7 +2366,7 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=8):
 
 def _check_single_stream_endpoint(url, timeout_sec=EPISODE_CHECK_TIMEOUT):
     try:
-        r = requests.get(url, timeout=timeout_sec)
+        r = requests.get(url, timeout=(1.5, float(timeout_sec)))
         if r.ok and len((r.json() or {}).get("streams") or []) > 0:
             return True
     except Exception:
@@ -2379,15 +2399,20 @@ def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_stor
     if len(endpoints) == 1:
         has_any = _check_single_stream_endpoint(endpoints[0], timeout_sec)
     elif len(endpoints) > 1:
-        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
+        pool = ThreadPoolExecutor(max_workers=len(endpoints))
+        try:
             futs = [pool.submit(_check_single_stream_endpoint, u, timeout_sec) for u in endpoints]
-            for fut in as_completed(futs):
+            for fut in as_completed(futs, timeout=timeout_sec + 1.0):
                 try:
-                    if fut.result():
+                    if fut.result(timeout=0.5):
                         has_any = True
                         break
                 except Exception:
                     pass
+        except Exception:
+            pass
+        finally:
+            pool.shutdown(wait=False)
 
     with _STREAMS_CACHE_LOCK:
         cache_store[cache_k] = {"has": has_any, "ts": now_ts}
@@ -2419,15 +2444,20 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             pending_nums.append(en)
     t0 = time.time()
     if pending_nums:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(pending_nums))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(max_workers, len(pending_nums)))
+        try:
             futs = {pool.submit(_episode_has_streams_with_cache, cfg, base_id, season_num, en, cache_store, now_ts, EPISODE_CHECK_TIMEOUT): en for en in pending_nums}
-            for fut in as_completed(futs):
+            for fut in as_completed(futs, timeout=20.0):
                 try:
-                    ok, chg = fut.result()
+                    ok, chg = fut.result(timeout=4.0)
                     dirty = dirty or chg
                     results_by_num[futs[fut]] = ok
                 except Exception:
                     results_by_num[futs[fut]] = False
+        except Exception:
+            pass
+        finally:
+            pool.shutdown(wait=False)
     if dirty:
         with _STREAMS_CACHE_LOCK:
             snapshot = dict(cache_store)
@@ -2932,7 +2962,7 @@ def search_catalogs(cfg, params):
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             for fut in as_completed([pool.submit(_search_single_provider, k, u, section, query) for k, u in targets]):
                 try:
-                    combined_metas.extend(fut.result() or [])
+                    combined_metas.extend(fut.result(timeout=TIMEOUT) or [])
                 except Exception:
                     pass
     deduped = _dedupe_metas(combined_metas)
@@ -2966,7 +2996,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
         return []
     videos = []
     try:
-        r_show = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=4.0)
+        r_show = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=(TMDB_CONNECT_TIMEOUT, TMDB_READ_TIMEOUT))
         if not r_show.ok:
             return []
         s_nums = [parse_int_safe(s.get("season_number"), -1) for s in (r_show.json().get("seasons") or []) if isinstance(s, dict) and parse_int_safe(s.get("season_number"), -1) >= 0 and is_aired_date(str(s.get("air_date") or "").strip(), True)]
@@ -2974,7 +3004,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
         def _fetch_season(sn):
             out = []
             try:
-                r_ep = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}/season/{sn}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=4.0)
+                r_ep = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}/season/{sn}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=(TMDB_CONNECT_TIMEOUT, TMDB_READ_TIMEOUT))
                 if r_ep.ok:
                     for e in (r_ep.json().get("episodes") or []):
                         if isinstance(e, dict) and parse_int_safe(e.get("episode_number"), 0) > 0 and is_aired_date(str(e.get("air_date") or "").strip(), True):
@@ -2984,9 +3014,14 @@ def _fetch_tmdb_tv_videos(tmdb_num):
             return out
 
         if s_nums:
-            with ThreadPoolExecutor(max_workers=min(8, len(s_nums))) as pool:
-                for res_list in pool.map(_fetch_season, s_nums):
+            pool = ThreadPoolExecutor(max_workers=min(6, len(s_nums)))
+            try:
+                for res_list in pool.map(_fetch_season, s_nums, timeout=12.0):
                     videos.extend(res_list)
+            except Exception:
+                pass
+            finally:
+                pool.shutdown(wait=False)
     except Exception:
         pass
     return videos
@@ -3298,7 +3333,7 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
             pass
     if title:
         try:
-            resp = requests.get(f"https://api.themoviedb.org/3/search/{'tv' if (suffix or meta_type in ('series', 'tv', 'anime.series')) else 'movie'}", params={"api_key": TMDB_PUBLIC_API_KEY, "query": re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip(), "language": "es-ES"}, timeout=3.5)
+            resp = requests.get(f"https://api.themoviedb.org/3/search/{'tv' if (suffix or meta_type in ('series', 'tv', 'anime.series')) else 'movie'}", params={"api_key": TMDB_PUBLIC_API_KEY, "query": re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip(), "language": "es-ES"}, timeout=(TMDB_CONNECT_TIMEOUT, 3.0))
             if resp.ok and (resp.json().get("results") or []):
                 return f"tmdb:{resp.json()['results'][0]['id']}{suffix}"
         except Exception:
@@ -3331,7 +3366,7 @@ def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
     if not clean_tmdb:
         return "", "", ""
     try:
-        resp = requests.get(f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"}, timeout=5.0)
+        resp = requests.get(f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"}, timeout=(TMDB_CONNECT_TIMEOUT, 4.0))
         if resp.ok:
             data = resp.json()
             ext = data.get("external_ids") or {}
@@ -3394,7 +3429,7 @@ def format_stream_label(stream_obj):
 
 def follow_pelis_play_url(play_url):
     try:
-        resp = requests.get(play_url, allow_redirects=True, stream=True, timeout=TIMEOUT)
+        resp = requests.get(play_url, allow_redirects=True, stream=True, timeout=(3.0, TIMEOUT))
         final_url = resp.url
         resp.close()
         return final_url or play_url
@@ -3406,7 +3441,7 @@ def ad_unrestrict(apikey, link):
     if not apikey or not link:
         return link
     try:
-        data = requests.get("https://api.alldebrid.com/v4/link/unlock", params={"agent": "KodiPelisDirect", "apikey": apikey, "link": link}, timeout=TIMEOUT).json()
+        data = requests.get("https://api.alldebrid.com/v4/link/unlock", params={"agent": "KodiPelisDirect", "apikey": apikey, "link": link}, timeout=(3.0, TIMEOUT)).json()
         if data.get("status") == "success" and (data.get("data") or {}).get("link"):
             return data["data"]["link"]
     except Exception:
