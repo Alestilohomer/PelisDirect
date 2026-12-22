@@ -17,9 +17,10 @@ from .providers import (
 )
 from .storage import (
     ADDON_NAME, ARTWORK_CACHE_TTL, KODI_LOG_PATH, PAGE_SIZE,
-    REBORN_ROOT_IDS, REBORN_SEARCH_IDS, TIMEOUT, build_plugin_url,
-    close_handle, http_get_with_provider_health, is_provider_in_cooldown,
-    log, notify, save_config, trigger_kodi_widgets_refresh,
+    REBORN_ROOT_IDS, REBORN_SEARCH_IDS, TIMEOUT, TRAKT_PAGE_LIMIT,
+    build_plugin_url, close_handle, http_get_with_provider_health,
+    is_provider_in_cooldown, log, notify, save_config,
+    trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
     enrich_metas_with_tmdb, extract_imdb_id, extract_tmdb_id,
