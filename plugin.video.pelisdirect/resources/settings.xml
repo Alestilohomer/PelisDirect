@@ -1,1 +1,13 @@
-a
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<settings>
+    <category label="Proveedores">
+        <setting id="manifest_url" type="text" label="URL manifest.json PeLiS" default=""/>
+        <setting id="reborn_manifest_url" type="text" label="URL manifest.json Reborn" default=""/>
+        <setting id="ad_apikey" type="text" label="AllDebrid API Key" option="hidden" default=""/>
+        <setting id="resolve_unrestricted" type="bool" label="Desrestringir enlaces con AllDebrid" default="false"/>
+    </category>
+    <category label="Catálogos y Reproducción">
+        <setting id="show_filter_in_catalogs" type="bool" label="Mostrar filtro por género dentro de catálogos" default="false"/>
+        <setting id="filter_empty_episodes" type="bool" label="Ocultar episodios sin enlaces" default="true"/>
+    </category>
+</settings>
