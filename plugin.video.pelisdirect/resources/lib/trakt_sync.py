@@ -3,8 +3,8 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import requests
 import xbmc
 import xbmcgui
 from .storage import (
@@ -15,7 +15,7 @@ from .storage import (
     trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
-    extract_imdb_id, extract_tmdb_id, load_series_meta_cache,
+    extract_imdb_id, extract_tmdb_id,
     resolve_metadata_from_tmdb_id, resolve_tmdb_id_from_imdb,
 )
 
@@ -31,7 +31,6 @@ _MONITOR_LOCK = threading.Lock()
 
 
 def _clean_val(val):
-    import urllib.parse
     s = urllib.parse.unquote(str(val or "")).strip()
     if not s or "{" in s or "}" in s or s.lower() in ("none", "null"):
         return ""
@@ -796,6 +795,7 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
 
 
 def _get_cached_aired_episodes_for_show(ids, title="", season_filter=0):
+    from .providers import load_series_meta_cache
     imdb, tmdb, t_key = str((ids or {}).get("imdb") or "").strip(), re.sub(r"\D", "", str((ids or {}).get("tmdb") or "")), _normalize_title_key(title)
     cache = load_series_meta_cache()
     matched_meta = next((e["meta"] for e in cache.values() if isinstance(e, dict) and isinstance(e.get("meta"), dict) and ((imdb and extract_imdb_id(e["meta"]) == imdb) or (tmdb and extract_tmdb_id(e["meta"]) == tmdb) or (t_key and _normalize_title_key(e["meta"].get("name") or e["meta"].get("title") or "") == t_key))), None)
