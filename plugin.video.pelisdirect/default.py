@@ -28,6 +28,9 @@ MANIFEST_CACHE_TTL = 3600
 ARTWORK_CACHE_TTL = 86400 * 7
 SERIES_META_CACHE_TTL = 86400
 STREAM_FOUND_TTL = 86400 * 15
+STREAM_EMPTY_TTL = 3600
+EPISODE_CHECK_TIMEOUT = 2.5
+EPISODE_FILTER_WORKERS = 5
 PAGE_SIZE = 25
 WIDGET_MAX_ITEMS = PAGE_SIZE
 TRAKT_API_URL = "https://api.trakt.tv"
@@ -1433,7 +1436,7 @@ def _find_next_episode_info(cfg, media_id="", series_title="", season=0, episode
     return {"media_id": next_ep_id, "season": next_s, "episode": next_e, "display_label": disp_ep, "full_title": f"{clean_s_title} ({disp_ep})" if clean_s_title else disp_ep, "series_title": clean_s_title, "duration_sec": extract_duration_seconds(next_v) or extract_duration_seconds(meta)}
 
 
-def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="", season="", episode="", ignore_cooldown=False):
+def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="", season="", episode="", ignore_cooldown=True):
     endpoints = []
     if cfg.get("manifest_url"):
         endpoints.append((build_stream_url(cfg["manifest_url"], media_type, media_id), "PeLiS", "P", "pelis", True))
@@ -2329,34 +2332,57 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
     return out
 
 
-def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_store, now_ts, timeout_sec=4.0):
+def _check_single_stream_endpoint(url, timeout_sec=EPISODE_CHECK_TIMEOUT):
+    try:
+        r = requests.get(url, timeout=timeout_sec)
+        if r.ok and len((r.json() or {}).get("streams") or []) > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_store, now_ts, timeout_sec=EPISODE_CHECK_TIMEOUT):
     clean_base = clean_val(base_id)
     if not clean_base or season_num <= 0 or ep_num <= 0:
         return False, False
     cache_k = f"{clean_base}:{season_num}:{ep_num}"
     with _STREAMS_CACHE_LOCK:
         entry = cache_store.get(cache_k)
-    if isinstance(entry, dict) and entry.get("has") and (now_ts - float(entry.get("ts") or 0.0)) < STREAM_FOUND_TTL:
-        return True, False
+    if isinstance(entry, dict):
+        ts_val = float(entry.get("ts") or 0.0)
+        if entry.get("has") and (now_ts - ts_val) < STREAM_FOUND_TTL:
+            return True, False
+        if (not entry.get("has")) and (now_ts - ts_val) < STREAM_EMPTY_TTL:
+            return False, False
+
     ep_id = f"{clean_base}:{season_num}:{ep_num}"
-    endpoints = ([(build_stream_url(cfg["manifest_url"], "series", ep_id), "pelis")] if (cfg.get("manifest_url") and clean_base.startswith(("tt", "tmdb:"))) else []) + ([(build_stream_url(cfg["reborn_manifest_url"], "series", ep_id), "reborn")] if cfg.get("reborn_manifest_url") else [])
+    endpoints = []
+    if cfg.get("manifest_url") and clean_base.startswith(("tt", "tmdb:")):
+        endpoints.append(build_stream_url(cfg["manifest_url"], "series", ep_id))
+    if cfg.get("reborn_manifest_url"):
+        endpoints.append(build_stream_url(cfg["reborn_manifest_url"], "series", ep_id))
+
     has_any = False
-    for ep_url, s_key in endpoints:
-        try:
-            r = requests.get(ep_url, timeout=timeout_sec)
-            if r.ok and len((r.json() or {}).get("streams") or []) > 0:
-                has_any = True
-                break
-        except Exception:
-            pass
-    if has_any:
-        with _STREAMS_CACHE_LOCK:
-            cache_store[cache_k] = {"has": True, "ts": now_ts}
-        return True, True
-    return False, False
+    if len(endpoints) == 1:
+        has_any = _check_single_stream_endpoint(endpoints[0], timeout_sec)
+    elif len(endpoints) > 1:
+        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
+            futs = [pool.submit(_check_single_stream_endpoint, u, timeout_sec) for u in endpoints]
+            for fut in as_completed(futs):
+                try:
+                    if fut.result():
+                        has_any = True
+                        break
+                except Exception:
+                    pass
+
+    with _STREAMS_CACHE_LOCK:
+        cache_store[cache_k] = {"has": has_any, "ts": now_ts}
+    return has_any, True
 
 
-def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, watched_ep_nums=None, max_workers=5):
+def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, watched_ep_nums=None, max_workers=EPISODE_FILTER_WORKERS):
     if not episodes or not cfg.get("filter_empty_episodes") or (not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url")):
         return episodes
     watched_nums = watched_ep_nums if isinstance(watched_ep_nums, set) else set()
@@ -2369,14 +2395,19 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             continue
         with _STREAMS_CACHE_LOCK:
             entry = cache_store.get(f"{clean_val(base_id)}:{season_num}:{en}")
-        if isinstance(entry, dict) and entry.get("has") and (now_ts - float(entry.get("ts") or 0.0)) < STREAM_FOUND_TTL:
-            results_by_num[en] = True
-            continue
+        if isinstance(entry, dict):
+            ts_val = float(entry.get("ts") or 0.0)
+            if entry.get("has") and (now_ts - ts_val) < STREAM_FOUND_TTL:
+                results_by_num[en] = True
+                continue
+            if (not entry.get("has")) and (now_ts - ts_val) < STREAM_EMPTY_TTL:
+                results_by_num[en] = False
+                continue
         if en not in pending_nums:
             pending_nums.append(en)
     if pending_nums:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(pending_nums))) as pool:
-            futs = {pool.submit(_episode_has_streams_with_cache, cfg, base_id, season_num, en, cache_store, now_ts, 4.0): en for en in pending_nums}
+            futs = {pool.submit(_episode_has_streams_with_cache, cfg, base_id, season_num, en, cache_store, now_ts, EPISODE_CHECK_TIMEOUT): en for en in pending_nums}
             for fut in as_completed(futs):
                 try:
                     ok, chg = fut.result()
@@ -2898,7 +2929,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
         return []
     videos = []
     try:
-        r_show = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=5)
+        r_show = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=4.0)
         if not r_show.ok:
             return []
         s_nums = [parse_int_safe(s.get("season_number"), -1) for s in (r_show.json().get("seasons") or []) if isinstance(s, dict) and parse_int_safe(s.get("season_number"), -1) >= 0 and is_aired_date(str(s.get("air_date") or "").strip(), True)]
@@ -2906,7 +2937,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
         def _fetch_season(sn):
             out = []
             try:
-                r_ep = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}/season/{sn}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=5)
+                r_ep = requests.get(f"https://api.themoviedb.org/3/tv/{clean_t}/season/{sn}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES"}, timeout=4.0)
                 if r_ep.ok:
                     for e in (r_ep.json().get("episodes") or []):
                         if isinstance(e, dict) and parse_int_safe(e.get("episode_number"), 0) > 0 and is_aired_date(str(e.get("air_date") or "").strip(), True):
@@ -2974,7 +3005,7 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     for meta_url, s_key in urls_to_try:
         log(f"Consultando meta de serie: {meta_url}")
         try:
-            resp, _ = _http_get_with_provider_health(meta_url, s_key, 6.0)
+            resp, _ = _http_get_with_provider_health(meta_url, s_key, 3.5)
             if resp is not None and resp.ok:
                 meta_obj = (resp.json() or {}).get("meta")
                 if isinstance(meta_obj, dict):
@@ -2982,6 +3013,8 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
                     vids = meta_obj.get("videos") if isinstance(meta_obj.get("videos"), list) else []
                     if len(vids) > best_count:
                         best_count, best_provider_meta = len(vids), meta_obj
+                    if best_count > 0 and s_key == source:
+                        break
         except Exception as exc:
             log(f"Error consultando meta de serie '{meta_url}': {exc}", xbmc.LOGWARNING)
     base_meta = best_provider_meta or fallback_meta
@@ -3142,7 +3175,7 @@ def list_season_episodes(cfg, params):
             watched_by_ep_num[en] = wf
             if wf:
                 watched_ep_nums.add(en)
-    episodes = sorted(_dedupe_season_episodes(filter_episodes_with_streams_parallel(cfg, resolved_base_id or series_id, episodes, target_season, watched_ep_nums, 5)), key=lambda v: parse_int_safe(v.get("episode"), 0))
+    episodes = sorted(_dedupe_season_episodes(filter_episodes_with_streams_parallel(cfg, resolved_base_id or series_id, episodes, target_season, watched_ep_nums, EPISODE_FILTER_WORKERS)), key=lambda v: parse_int_safe(v.get("episode"), 0))
     if not episodes:
         notify(ADDON_NAME, "No hay episodios con enlaces en esta temporada", xbmcgui.NOTIFICATION_INFO)
         xbmcplugin.setContent(HANDLE, "episodes")
@@ -3216,7 +3249,7 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
     base_prefix_id, suffix = ":".join(parts[:2]) if len(parts) >= 2 else clean_id, (":" + ":".join(parts[2:]) if len(parts) > 2 else "")
     if clean_id.startswith("reborn:") and cfg.get("reborn_manifest_url"):
         try:
-            resp, _ = _http_get_with_provider_health(build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id), "reborn", 10)
+            resp, _ = _http_get_with_provider_health(build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id), "reborn", 3.5)
             if resp is not None and resp.ok:
                 bridged = extract_pelis_compatible_id((resp.json() or {}).get("meta") or {}, "")
                 if bridged.startswith(("tt", "tmdb:")):
@@ -3225,7 +3258,7 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
             pass
     if title:
         try:
-            resp = requests.get(f"https://api.themoviedb.org/3/search/{'tv' if (suffix or meta_type in ('series', 'tv', 'anime.series')) else 'movie'}", params={"api_key": TMDB_PUBLIC_API_KEY, "query": re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip(), "language": "es-ES"}, timeout=10)
+            resp = requests.get(f"https://api.themoviedb.org/3/search/{'tv' if (suffix or meta_type in ('series', 'tv', 'anime.series')) else 'movie'}", params={"api_key": TMDB_PUBLIC_API_KEY, "query": re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip(), "language": "es-ES"}, timeout=3.5)
             if resp.ok and (resp.json().get("results") or []):
                 return f"tmdb:{resp.json()['results'][0]['id']}{suffix}"
         except Exception:
@@ -3258,7 +3291,7 @@ def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
     if not clean_tmdb:
         return "", "", ""
     try:
-        resp = requests.get(f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"}, timeout=10)
+        resp = requests.get(f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"}, timeout=5.0)
         if resp.ok:
             data = resp.json()
             ext = data.get("external_ids") or {}
@@ -3352,7 +3385,7 @@ def resolve_stream_target(stream_obj, apikey, resolve_enabled):
     return direct_url
 
 
-def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", source_key="", ignore_cooldown=False):
+def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", source_key="", ignore_cooldown=True):
     s_key = (source_key or provider_label or "pelis").strip().lower()
     log(f"Consultando stream endpoint de {provider_label}: {endpoint_url}")
     try:
