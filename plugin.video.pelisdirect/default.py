@@ -601,22 +601,23 @@ def _resolve_cached_imdb_tmdb_aliases(imdb_id="", tmdb_id="", title=""):
 
     art_cache = load_artwork_cache()
     if isinstance(art_cache, dict):
-        if clean_imdb:
-            mc = art_cache.get(f"imdb2tmdb:{clean_imdb}")
-            if isinstance(mc, dict):
-                tid = re.sub(r"\D", "", str(mc.get("tmdb_id") or ""))
-                if tid:
-                    aliases.add(f"tmdb:{tid}")
-                    clean_tmdb = clean_tmdb or tid
-        if clean_tmdb:
-            entry = art_cache.get(f"tv:{clean_tmdb}")
-            if isinstance(entry, dict):
-                iid = str(entry.get("imdb_id") or "").strip()
-                if iid.startswith("tt"):
-                    aliases.add(iid)
-                etitle = normalize_title_key(entry.get("title_es") or "")
-                if etitle:
-                    aliases.add(f"title:{etitle}")
+        with _ARTWORK_CACHE_LOCK:
+            if clean_imdb:
+                mc = art_cache.get(f"imdb2tmdb:{clean_imdb}")
+                if isinstance(mc, dict):
+                    tid = re.sub(r"\D", "", str(mc.get("tmdb_id") or ""))
+                    if tid:
+                        aliases.add(f"tmdb:{tid}")
+                        clean_tmdb = clean_tmdb or tid
+            if clean_tmdb:
+                entry = art_cache.get(f"tv:{clean_tmdb}")
+                if isinstance(entry, dict):
+                    iid = str(entry.get("imdb_id") or "").strip()
+                    if iid.startswith("tt"):
+                        aliases.add(iid)
+                    etitle = normalize_title_key(entry.get("title_es") or "")
+                    if etitle:
+                        aliases.add(f"title:{etitle}")
 
     meta_cache = load_series_meta_cache()
     if isinstance(meta_cache, dict):
@@ -1519,15 +1520,15 @@ def _find_next_episode_info(cfg, media_id="", series_title="", season=0, episode
     return {"media_id": next_ep_id, "season": next_s, "episode": next_e, "display_label": disp_ep, "full_title": f"{clean_s_title} ({disp_ep})" if clean_s_title else disp_ep, "series_title": clean_s_title, "duration_sec": extract_duration_seconds(next_v) or extract_duration_seconds(meta)}
 
 
-def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="", season="", episode=""):
+def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="", season="", episode="", ignore_cooldown=False):
     endpoints = []
     if cfg.get("manifest_url"):
-        endpoints.append((build_stream_url(cfg["manifest_url"], media_type, media_id), "PeLiS", "P", "pelis"))
+        endpoints.append((build_stream_url(cfg["manifest_url"], media_type, media_id), "PeLiS", "P", "pelis", ignore_cooldown))
     if cfg.get("reborn_manifest_url"):
         reborn_id = direct_media_id if str(direct_media_id).startswith("reborn:") else media_id
         if media_type == "series" and season and episode and reborn_id.count(":") < 2:
             reborn_id = f"{reborn_id}:{int(season)}:{int(episode)}"
-        endpoints.append((build_stream_url(cfg["reborn_manifest_url"], media_type, reborn_id), "Reborn", "R", "reborn"))
+        endpoints.append((build_stream_url(cfg["reborn_manifest_url"], media_type, reborn_id), "Reborn", "R", "reborn", ignore_cooldown))
     raw_streams = []
     if len(endpoints) == 1:
         raw_streams = fetch_streams_from_endpoint(*endpoints[0])
@@ -2416,7 +2417,7 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10):
     return out
 
 
-def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_store, now_ts, timeout_sec=2.0):
+def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_store, now_ts, timeout_sec=4.0):
     clean_base = clean_val(base_id)
     if not clean_base or season_num <= 0 or ep_num <= 0:
         return False, False
@@ -2461,7 +2462,7 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             pending_nums.append(en)
     if pending_nums:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(pending_nums))) as pool:
-            futs = {pool.submit(_episode_has_streams_with_cache, cfg, base_id, season_num, en, cache_store, now_ts, 2.0): en for en in pending_nums}
+            futs = {pool.submit(_episode_has_streams_with_cache, cfg, base_id, season_num, en, cache_store, now_ts, 4.0): en for en in pending_nums}
             for fut in as_completed(futs):
                 try:
                     ok, chg = fut.result()
@@ -2559,10 +2560,10 @@ def _find_target_episode_for_progress_show(cfg, series_id, title="", source="pel
     }
 
 
-def _redirect_to_seasons_replace(seasons_url):
+def _close_progress_handle_and_open_seasons(seasons_url):
     if HANDLE >= 0:
         close_handle(succeeded=False)
-    xbmc.executebuiltin(f"Container.Update({seasons_url},replace)")
+    xbmc.executebuiltin(f"ActivateWindow(10025,{seasons_url},return)")
 
 
 def open_progress_show_play(cfg, params):
@@ -2587,28 +2588,41 @@ def open_progress_show_play(cfg, params):
 
     ep_info = _find_target_episode_for_progress_show(cfg, series_id, title, source, meta_type)
     if not ep_info:
-        _redirect_to_seasons_replace(seasons_url)
+        if HANDLE >= 0:
+            close_handle(succeeded=False)
         return
 
     eff_poster = poster or ep_info.get("poster") or ""
     eff_bg = background or ep_info.get("background") or ""
     eff_logo = clearlogo or ep_info.get("clearlogo") or ""
 
-    raw_streams = _collect_raw_streams_for_target(cfg, "series", ep_info["media_id"], ep_info["media_id"], str(ep_info["season"]), str(ep_info["episode"]))
+    raw_streams = _collect_raw_streams_for_target(
+        cfg, "series", ep_info["media_id"], ep_info["media_id"],
+        str(ep_info["season"]), str(ep_info["episode"]), ignore_cooldown=False,
+    )
     if not raw_streams:
-        notify(ADDON_NAME, "No se encontraron enlaces; abriendo temporadas", xbmcgui.NOTIFICATION_INFO)
-        _redirect_to_seasons_replace(seasons_url)
+        raw_streams = _collect_raw_streams_for_target(
+            cfg, "series", ep_info["media_id"], ep_info["media_id"],
+            str(ep_info["season"]), str(ep_info["episode"]), ignore_cooldown=True,
+        )
+    if not raw_streams:
+        notify(ADDON_NAME, "No se encontraron enlaces para el episodio", xbmcgui.NOTIFICATION_INFO)
+        if HANDLE >= 0:
+            close_handle(succeeded=False)
         return
 
     streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
     idx = xbmcgui.Dialog().select(f"Selecciona enlace: {ep_info['title']}", [format_stream_label(s) for s in streams])
     if idx < 0:
-        _redirect_to_seasons_replace(seasons_url)
+        if HANDLE >= 0:
+            close_handle(succeeded=False)
+        xbmc.executebuiltin(f"Container.Update({seasons_url})")
         return
 
     final_url = resolve_stream_target(streams[idx], cfg.get("ad_apikey") or "", bool(cfg.get("resolve_unrestricted")))
     if not final_url:
-        _redirect_to_seasons_replace(seasons_url)
+        if HANDLE >= 0:
+            close_handle(succeeded=False)
         return
 
     item = xbmcgui.ListItem(label=ep_info["title"], path=final_url)
@@ -3139,7 +3153,7 @@ def list_series_seasons(cfg, params):
         return
     for s_num in seasons_found:
         s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
-        air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()
+        air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()[:10]
         ep_total = aired_season_eps.get(s_num) or parse_int_safe(s_info.get("episode_count"), 0)
         s_poster = str(s_info.get("poster") or poster).strip()
         s_rating = parse_float_safe(s_info.get("rating"), 0.0)
@@ -3147,7 +3161,9 @@ def list_series_seasons(cfg, params):
             get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num),
             get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num),
         )
-        li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=" · ".join(p for p in (air_date[:10], f"{ep_total} episodios" if ep_total > 0 else "") if p))
+        li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=air_date)
+        if air_date:
+            li.setLabel2(air_date)
         info_tag = li.getVideoInfoTag()
         info_tag.setTitle(f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0")
         info_tag.setTvShowTitle(series_title_es)
@@ -3156,6 +3172,14 @@ def list_series_seasons(cfg, params):
             info_tag.setPlot(show_plot)
         if s_rating > 0.0:
             info_tag.setRating(s_rating)
+        if air_date:
+            try:
+                info_tag.setPremiered(air_date)
+            except Exception:
+                pass
+            yr = parse_int_safe(air_date[:4], 0)
+            if yr > 1900:
+                info_tag.setYear(yr)
         if s_watched_cnt > 0 and ep_total > 0 and s_watched_cnt >= ep_total:
             info_tag.setPlaycount(1)
         info_tag.setMediaType("season")
@@ -3429,11 +3453,11 @@ def resolve_stream_target(stream_obj, apikey, resolve_enabled):
     return direct_url
 
 
-def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", source_key=""):
+def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", source_key="", ignore_cooldown=False):
     s_key = (source_key or provider_label or "pelis").strip().lower()
     log(f"Consultando stream endpoint de {provider_label}: {endpoint_url}")
     try:
-        resp, skipped_cd = _http_get_with_provider_health(endpoint_url, s_key, TIMEOUT)
+        resp, skipped_cd = _http_get_with_provider_health(endpoint_url, s_key, TIMEOUT, ignore_cooldown=ignore_cooldown)
         if skipped_cd or resp is None or int(resp.status_code or 0) == 404:
             return []
         streams = (resp.json() or {}).get("streams") or []
