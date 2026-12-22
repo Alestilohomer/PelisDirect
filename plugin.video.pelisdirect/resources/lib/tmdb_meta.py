@@ -1,3 +1,4 @@
+import json
 import re
 import threading
 import time
@@ -19,7 +20,7 @@ def load_artwork_cache(force_reload=False):
             return _ARTWORK_CACHE_MEM
         try:
             with open(ARTWORK_CACHE_PATH, "r", encoding="utf-8") as f:
-                data = json_load(f.read())
+                data = json.loads(f.read())
             if isinstance(data, dict):
                 _ARTWORK_CACHE_MEM = data
                 return _ARTWORK_CACHE_MEM
@@ -27,11 +28,6 @@ def load_artwork_cache(force_reload=False):
             pass
         _ARTWORK_CACHE_MEM = {}
         return _ARTWORK_CACHE_MEM
-
-
-def json_load(raw):
-    import json
-    return json.loads(raw)
 
 
 def save_artwork_cache(cache_dict):
@@ -101,6 +97,27 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
         cache[cache_key] = {"ts": now, "tmdb_id": found_id}
         save_artwork_cache(cache)
     return found_id
+
+
+def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    if not clean_tmdb:
+        return "", "", ""
+    try:
+        resp = get_http_session().get(
+            f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}",
+            params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"},
+            timeout=10,
+        )
+        if resp.ok:
+            data = resp.json()
+            ext = data.get("external_ids") or {}
+            imdb_id = str(ext.get("imdb_id") or data.get("imdb_id") or "").strip()
+            title = str(data.get("title") or data.get("name") or "").strip()
+            return imdb_id, title, ""
+    except Exception:
+        pass
+    return "", "", ""
 
 
 def _pick_best_clearlogo_path(logos):
