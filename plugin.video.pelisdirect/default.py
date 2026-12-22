@@ -43,8 +43,8 @@ TRAKT_MAX_PAGES = 200
 DEFAULT_TRAKT_CLIENT_ID = "GpkelFtGwC1LNyBZuQY6egILzJQg4h3uTdOKuubNOn4"
 
 TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
-TMDB_CONNECT_TIMEOUT = 2.0
-TMDB_READ_TIMEOUT = 3.0
+TMDB_CONNECT_TIMEOUT = 1.5
+TMDB_READ_TIMEOUT = 2.5
 
 DATA_DIR = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}/")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -173,7 +173,7 @@ def record_provider_failure(source_key, reason=""):
 
 def _http_get_with_provider_health(url, source_key, timeout=TIMEOUT, ignore_cooldown=False):
     t0 = time.time()
-    req_timeout = timeout if isinstance(timeout, tuple) else (min(3.0, float(timeout)), float(timeout))
+    req_timeout = timeout if isinstance(timeout, tuple) else (min(2.5, float(timeout)), float(timeout))
     try:
         resp = requests.get(url, timeout=req_timeout)
         status = int(resp.status_code or 0)
@@ -428,7 +428,7 @@ def refresh_trakt_token_if_needed(cfg, auth):
             f"{TRAKT_API_URL}/oauth/token",
             json=body,
             headers={"Content-Type": "application/json", "trakt-api-version": "2", "trakt-api-key": client_id},
-            timeout=(3.0, 10.0),
+            timeout=(2.5, 8.0),
         )
         if resp.ok:
             new_data = resp.json()
@@ -449,7 +449,7 @@ def get_trakt_access_token(cfg, notify_missing=False):
     return token
 
 
-def trakt_request_with_headers(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=6.0):
+def trakt_request_with_headers(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=5.0):
     client_id = get_effective_trakt_client_id(cfg)
     if not client_id:
         return None, {}
@@ -468,7 +468,7 @@ def trakt_request_with_headers(method, path, cfg, params=None, payload=None, aut
     t0 = time.time()
     try:
         resp = requests.request(
-            method=method.upper(), url=url, headers=headers, params=params, json=payload, timeout=(2.5, float(timeout_sec)),
+            method=method.upper(), url=url, headers=headers, params=params, json=payload, timeout=(2.0, float(timeout_sec)),
         )
         dt_ms = int((time.time() - t0) * 1000)
         resp.raise_for_status()
@@ -485,7 +485,7 @@ def trakt_request_with_headers(method, path, cfg, params=None, payload=None, aut
         return None, {}
 
 
-def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=6.0):
+def trakt_request(method, path, cfg, params=None, payload=None, auth_required=True, notify_missing=True, timeout_sec=5.0):
     parsed, _ = trakt_request_with_headers(
         method=method, path=path, cfg=cfg, params=params, payload=payload,
         auth_required=auth_required, notify_missing=notify_missing, timeout_sec=timeout_sec,
@@ -493,7 +493,7 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
     return parsed
 
 
-def trakt_fetch_paginated(path, cfg, base_params=None, limit=TRAKT_PAGE_LIMIT, max_pages=TRAKT_MAX_PAGES, timeout_sec=8.0):
+def trakt_fetch_paginated(path, cfg, base_params=None, limit=TRAKT_PAGE_LIMIT, max_pages=TRAKT_MAX_PAGES, timeout_sec=6.0):
     all_items, page, page_limit = [], 1, max(1, int(limit or TRAKT_PAGE_LIMIT))
     while page <= max_pages:
         q_params = dict(base_params or {})
@@ -885,8 +885,6 @@ def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_f
     has_data = bool(db.get("movie_imdb") or db.get("movie_tmdb") or db.get("show_watched") or db.get("last_check_ts", 0) > 0)
     if force_full or not has_data or (now - float(db.get("last_full_sync_ts") or db.get("last_check_ts") or 0.0)) >= TRAKT_FULL_SYNC_SECONDS:
         return sync_trakt_database(cfg, show_progress=show_progress, notify_result=notify_result)[0]
-    if (now - float(db.get("last_check_ts") or 0.0)) < TRAKT_AUTO_CHECK_SECONDS:
-        return True
     return True
 
 
@@ -1708,7 +1706,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
             return str(cached.get("tmdb_id") or "").strip()
     found_id = ""
     try:
-        resp = requests.get(f"https://api.themoviedb.org/3/find/{clean_imdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"}, timeout=(TMDB_CONNECT_TIMEOUT, 2.5))
+        resp = requests.get(f"https://api.themoviedb.org/3/find/{clean_imdb}", params={"api_key": TMDB_PUBLIC_API_KEY, "external_source": "imdb_id"}, timeout=(TMDB_CONNECT_TIMEOUT, 2.0))
         if resp.ok:
             data = resp.json()
             bucket = (data.get("tv_results" if is_series else "movie_results") or []) or ((data.get("movie_results") or []) + (data.get("tv_results") or []))
@@ -1746,9 +1744,9 @@ def _pick_best_clearlogo_path(logos):
     return valid[0][0]
 
 
-def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id=""):
+def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", allow_imdb_lookup=True):
     clean_id, resolved_from_imdb = re.sub(r"\D", "", str(tmdb_id or "")), False
-    if not clean_id and imdb_id:
+    if not clean_id and imdb_id and allow_imdb_lookup:
         clean_id = resolve_tmdb_id_from_imdb(imdb_id, is_series)
         resolved_from_imdb = bool(clean_id)
     if not clean_id:
@@ -1851,20 +1849,24 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=4):
     cache_dirty = False
     if to_fetch:
         pool = ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch)))
-        try:
-            futs = {pool.submit(fetch_tmdb_full_meta, tid, ser, iid): idx for idx, tid, ser, iid in to_fetch}
-            for fut in as_completed(futs, timeout=7.5):
-                try:
-                    info, dirty = fut.result(timeout=2.5)
-                    cache_dirty = cache_dirty or dirty
-                    if info:
-                        enriched_by_idx[futs[fut]] = info
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        finally:
-            pool.shutdown(wait=False)
+        futs = {pool.submit(fetch_tmdb_full_meta, tid, ser, iid, False): idx for idx, tid, ser, iid in to_fetch}
+        deadline = time.time() + 4.5
+        pending = set(futs.keys())
+        while pending and time.time() < deadline:
+            rem = max(0.05, deadline - time.time())
+            try:
+                for fut in as_completed(list(pending), timeout=min(1.0, rem)):
+                    pending.discard(fut)
+                    try:
+                        info, dirty = fut.result(timeout=0.5)
+                        cache_dirty = cache_dirty or dirty
+                        if info:
+                            enriched_by_idx[futs[fut]] = info
+                    except Exception:
+                        pass
+            except Exception:
+                break
+        pool.shutdown(wait=False)
         if cache_dirty:
             with _ARTWORK_CACHE_LOCK:
                 snapshot = dict(cache)
@@ -2324,26 +2326,26 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=4):
 
     def _one(k):
         lookup_k, is_s, t_id, i_id = k
-        info, dirty = fetch_tmdb_full_meta(t_id, is_s, i_id)
+        info, dirty = fetch_tmdb_full_meta(t_id, is_s, i_id, allow_imdb_lookup=False)
         if not info:
             return (lookup_k, is_s), {}, dirty
         return (lookup_k, is_s), {"title_es": info.get("title_es") or "", "overview": info.get("overview") or "", "poster": info.get("poster") or "", "background": info.get("background") or "", "description": info.get("overview") or "", "year": str(info.get("year") or "") if info.get("year") else "", "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "", "rating": str(info.get("rating") or "") if info.get("rating") else "", "seasons_meta": info.get("seasons_meta") if isinstance(info.get("seasons_meta"), dict) else {}}, dirty
 
     pool = ThreadPoolExecutor(max_workers=min(max_workers, len(unique_specs)))
-    try:
-        futs = [pool.submit(_one, k) for k in unique_specs]
-        for fut in as_completed(futs, timeout=7.5):
-            try:
-                out_k, summ, d_flag = fut.result(timeout=2.5)
-                any_dirty = any_dirty or d_flag
-                if summ:
-                    out[out_k] = summ
-            except Exception:
-                pass
-    except Exception:
-        pass
-    finally:
-        pool.shutdown(wait=False)
+    fut_to_k = {pool.submit(_one, k): k for k in unique_specs}
+    deadline = time.time() + 4.5
+    for fut in list(fut_to_k.keys()):
+        rem = max(0.0, deadline - time.time())
+        if rem <= 0.0:
+            break
+        try:
+            out_k, summ, d_flag = fut.result(timeout=min(2.0, rem))
+            any_dirty = any_dirty or d_flag
+            if summ:
+                out[out_k] = summ
+        except Exception:
+            pass
+    pool.shutdown(wait=False)
     if any_dirty:
         with _ARTWORK_CACHE_LOCK:
             snapshot = dict(load_artwork_cache())
@@ -3016,7 +3018,7 @@ def _fetch_tmdb_tv_videos(tmdb_num):
         if s_nums:
             pool = ThreadPoolExecutor(max_workers=min(4, len(s_nums)))
             try:
-                for res_list in pool.map(_fetch_season, s_nums, timeout=8.0):
+                for res_list in pool.map(_fetch_season, s_nums, timeout=6.0):
                     videos.extend(res_list)
             except Exception:
                 pass
@@ -3094,8 +3096,6 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     base_meta = best_provider_meta or fallback_meta
     tmdb_num = extract_tmdb_id(base_meta) or (bridged_id.split(":", 1)[1] if bridged_id.startswith("tmdb:") else "") or (clean_sid.split(":", 1)[1] if clean_sid.startswith("tmdb:") else "")
     imdb_id = extract_imdb_id(base_meta) or (bridged_id.split(":", 1)[0] if bridged_id.startswith("tt") else "") or (clean_sid.split(":", 1)[0] if clean_sid.startswith("tt") else "")
-    if not tmdb_num and imdb_id:
-        tmdb_num = resolve_tmdb_id_from_imdb(imdb_id, True)
     final_meta = base_meta
     if tmdb_num:
         tmdb_vids = _fetch_tmdb_tv_videos(tmdb_num)
@@ -3127,8 +3127,10 @@ def list_series_seasons(cfg, params):
         tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
         imdb_id = extract_imdb_id(meta) or (series_id.split(":", 1)[0] if series_id.startswith("tt") else "")
         tmdb_full = {}
-        if tmdb_id or imdb_id:
-            tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, True, imdb_id)
+        if tmdb_id:
+            diag(f"list_series_seasons tmdb_full inicio tv:{tmdb_id}")
+            tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, True, imdb_id, allow_imdb_lookup=False)
+            diag(f"list_series_seasons tmdb_full fin tv:{tmdb_id}")
             if dirty:
                 with _ARTWORK_CACHE_LOCK:
                     snapshot = dict(load_artwork_cache())
@@ -3232,8 +3234,8 @@ def list_season_episodes(cfg, params):
         tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
         imdb_id = extract_imdb_id(meta) or (series_id.split(":", 1)[0] if series_id.startswith("tt") else "")
         tmdb_full = {}
-        if tmdb_id or imdb_id:
-            tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, True, imdb_id)
+        if tmdb_id:
+            tmdb_full, dirty = fetch_tmdb_full_meta(tmdb_id, True, imdb_id, allow_imdb_lookup=False)
             if dirty:
                 with _ARTWORK_CACHE_LOCK:
                     snapshot = dict(load_artwork_cache())
@@ -3509,7 +3511,7 @@ def _hydrate_playback_artwork_and_meta(cfg, media_id, is_series, title, year_str
             year_val = int(entry.get("year") or 0)
         title = title or str(entry.get("title_es") or "").strip()
     elif tmdb_id or imdb_id:
-        t_meta, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=is_series, imdb_id=imdb_id)
+        t_meta, dirty = fetch_tmdb_full_meta(tmdb_id, is_series=is_series, imdb_id=imdb_id, allow_imdb_lookup=False)
         if dirty:
             with _ARTWORK_CACHE_LOCK:
                 snapshot = dict(load_artwork_cache())
