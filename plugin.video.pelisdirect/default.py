@@ -28,12 +28,8 @@ MANIFEST_CACHE_TTL = 3600
 ARTWORK_CACHE_TTL = 86400 * 7
 SERIES_META_CACHE_TTL = 86400
 STREAM_FOUND_TTL = 86400 * 15
-STREAM_EMPTY_TTL = 1800
 PAGE_SIZE = 25
 WIDGET_MAX_ITEMS = PAGE_SIZE
-PROVIDER_COOLDOWN_SHORT_SEC = 1200       # 20 min (intentos 1-3)
-PROVIDER_COOLDOWN_LONG_SEC = 3600        # 1 hora (a partir del 3.er intento fallido)
-PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS = 3
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
 TRAKT_PROGRESS_MIN_THRESHOLD = 0.01
@@ -48,7 +44,6 @@ TMDB_PUBLIC_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
 DATA_DIR = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}/")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 MANIFEST_CACHE_PATH = os.path.join(DATA_DIR, "manifest_cache.json")
-PROVIDER_HEALTH_PATH = os.path.join(DATA_DIR, "provider_health.json")
 ARTWORK_CACHE_PATH = os.path.join(DATA_DIR, "artwork_cache.json")
 SERIES_META_CACHE_PATH = os.path.join(DATA_DIR, "series_meta_cache.json")
 STREAMS_CACHE_PATH = os.path.join(DATA_DIR, "streams_cache.json")
@@ -86,8 +81,6 @@ _STREAMS_CACHE_MEM = None
 _STREAMS_CACHE_LOCK = threading.Lock()
 _TRAKT_DB_MEM = None
 _TRAKT_SHOW_PROG_LOCK = threading.Lock()
-_PROVIDER_HEALTH_MEM = None
-_PROVIDER_HEALTH_LOCK = threading.Lock()
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -160,107 +153,27 @@ def _atomic_write_json(target_path, data):
                 pass
 
 
-def load_provider_health(force_reload=False):
-    global _PROVIDER_HEALTH_MEM
-    with _PROVIDER_HEALTH_LOCK:
-        if not force_reload and isinstance(_PROVIDER_HEALTH_MEM, dict):
-            return _PROVIDER_HEALTH_MEM
-        if os.path.exists(PROVIDER_HEALTH_PATH):
-            try:
-                with open(PROVIDER_HEALTH_PATH, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    _PROVIDER_HEALTH_MEM = data
-                    return _PROVIDER_HEALTH_MEM
-            except Exception as exc:
-                log(f"Error leyendo provider_health.json: {exc}", xbmc.LOGWARNING)
-        _PROVIDER_HEALTH_MEM = {}
-        return _PROVIDER_HEALTH_MEM
-
-
-def save_provider_health(health_dict):
-    global _PROVIDER_HEALTH_MEM
-    with _PROVIDER_HEALTH_LOCK:
-        clean = dict(health_dict) if isinstance(health_dict, dict) else {}
-        _PROVIDER_HEALTH_MEM = clean
-        _atomic_write_json(PROVIDER_HEALTH_PATH, clean)
-
-
 def is_provider_in_cooldown(source_key, ignore_cooldown=False):
-    if ignore_cooldown:
-        return False, 0
-    key = str(source_key or "pelis").strip().lower()
-    health = load_provider_health(force_reload=True)
-    entry = health.get(key) if isinstance(health.get(key), dict) else {}
-    until_ts = float(entry.get("cooldown_until") or 0.0)
-    now = time.time()
-    if until_ts > now:
-        return True, int(until_ts - now)
     return False, 0
 
 
 def record_provider_success(source_key):
-    key = str(source_key or "pelis").strip().lower()
-    health = dict(load_provider_health(force_reload=True))
-    if key in health:
-        prev = health.get(key) if isinstance(health.get(key), dict) else {}
-        if int(prev.get("failed_attempts") or 0) > 0 or float(prev.get("cooldown_until") or 0.0) > 0.0:
-            diag(f"Proveedor '{key}' recuperado; se limpia cooldown previo.")
-        health.pop(key, None)
-        save_provider_health(health)
+    return
 
 
 def record_provider_failure(source_key, reason=""):
-    key = str(source_key or "pelis").strip().lower()
-    health = dict(load_provider_health(force_reload=True))
-    entry = dict(health.get(key) if isinstance(health.get(key), dict) else {})
-    attempts = int(entry.get("failed_attempts") or 0) + 1
-    now = time.time()
-
-    cooldown_sec = (
-        PROVIDER_COOLDOWN_LONG_SEC
-        if attempts >= PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS
-        else PROVIDER_COOLDOWN_SHORT_SEC
-    )
-
-    entry["failed_attempts"] = attempts
-    entry["last_error"] = str(reason or "")[:200]
-    entry["last_fail_ts"] = now
-    entry["cooldown_sec"] = cooldown_sec
-    entry["cooldown_until"] = now + cooldown_sec
-    health[key] = entry
-    save_provider_health(health)
-
-    mins = int(round(cooldown_sec / 60.0))
-    diag(
-        f"Proveedor '{key}' fallo #{attempts} ({reason}) -> cooldown de {mins} min "
-        f"({'modo 1h' if cooldown_sec >= PROVIDER_COOLDOWN_LONG_SEC else 'modo 20m'})"
-    )
-    return attempts, cooldown_sec
+    diag(f"Fallo en proveedor '{source_key}' ({reason}) sin cooldown.")
+    return 0, 0
 
 
 def _http_get_with_provider_health(url, source_key, timeout=TIMEOUT, ignore_cooldown=False):
-    in_cd, rem_sec = is_provider_in_cooldown(source_key, ignore_cooldown=ignore_cooldown)
-    if in_cd:
-        diag(f"Saltando petición a '{source_key}' por cooldown activo ({rem_sec}s restantes): {url}")
-        return None, True
-
     try:
         resp = requests.get(url, timeout=timeout)
         status = int(resp.status_code or 0)
-        if status in (403, 429) or status >= 500:
-            record_provider_failure(source_key, reason=f"HTTP {status}")
-            resp.raise_for_status()
         if status == 404:
             return resp, False
         resp.raise_for_status()
-        record_provider_success(source_key)
         return resp, False
-    except requests.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else 0
-        if status not in (403, 404, 429) and status < 500:
-            record_provider_failure(source_key, reason=f"HTTP {status}")
-        raise
     except Exception as exc:
         record_provider_failure(source_key, reason=str(exc))
         raise
@@ -1523,12 +1436,12 @@ def _find_next_episode_info(cfg, media_id="", series_title="", season=0, episode
 def _collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id="", season="", episode="", ignore_cooldown=False):
     endpoints = []
     if cfg.get("manifest_url"):
-        endpoints.append((build_stream_url(cfg["manifest_url"], media_type, media_id), "PeLiS", "P", "pelis", ignore_cooldown))
+        endpoints.append((build_stream_url(cfg["manifest_url"], media_type, media_id), "PeLiS", "P", "pelis", True))
     if cfg.get("reborn_manifest_url"):
         reborn_id = direct_media_id if str(direct_media_id).startswith("reborn:") else media_id
         if media_type == "series" and season and episode and reborn_id.count(":") < 2:
             reborn_id = f"{reborn_id}:{int(season)}:{int(episode)}"
-        endpoints.append((build_stream_url(cfg["reborn_manifest_url"], media_type, reborn_id), "Reborn", "R", "reborn", ignore_cooldown))
+        endpoints.append((build_stream_url(cfg["reborn_manifest_url"], media_type, reborn_id), "Reborn", "R", "reborn", True))
     raw_streams = []
     if len(endpoints) == 1:
         raw_streams = fetch_streams_from_endpoint(*endpoints[0])
@@ -1671,7 +1584,6 @@ def clear_manifest_cache():
             os.remove(MANIFEST_CACHE_PATH)
     except Exception:
         pass
-    save_provider_health({})
 
 
 def load_series_meta_cache():
@@ -1995,8 +1907,8 @@ def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
     if not force_refresh and entry.get("url") == clean_url and (time.time() - float(entry.get("ts") or 0)) < MANIFEST_CACHE_TTL and isinstance(entry.get("manifest"), dict):
         return entry["manifest"], True
     try:
-        resp, skipped_cd = _http_get_with_provider_health(clean_url, cache_key, TIMEOUT, force_refresh)
-        if skipped_cd or resp is None:
+        resp, _ = _http_get_with_provider_health(clean_url, cache_key, TIMEOUT, force_refresh)
+        if resp is None:
             return entry.get("manifest") if isinstance(entry.get("manifest"), dict) else {}, False
         manifest_data = resp.json()
         if isinstance(manifest_data, dict):
@@ -2424,22 +2336,24 @@ def _episode_has_streams_with_cache(cfg, base_id, season_num, ep_num, cache_stor
     cache_k = f"{clean_base}:{season_num}:{ep_num}"
     with _STREAMS_CACHE_LOCK:
         entry = cache_store.get(cache_k)
-    if isinstance(entry, dict) and (now_ts - float(entry.get("ts") or 0.0)) < (STREAM_FOUND_TTL if entry.get("has") else STREAM_EMPTY_TTL):
-        return bool(entry.get("has")), False
+    if isinstance(entry, dict) and entry.get("has") and (now_ts - float(entry.get("ts") or 0.0)) < STREAM_FOUND_TTL:
+        return True, False
     ep_id = f"{clean_base}:{season_num}:{ep_num}"
     endpoints = ([(build_stream_url(cfg["manifest_url"], "series", ep_id), "pelis")] if (cfg.get("manifest_url") and clean_base.startswith(("tt", "tmdb:"))) else []) + ([(build_stream_url(cfg["reborn_manifest_url"], "series", ep_id), "reborn")] if cfg.get("reborn_manifest_url") else [])
     has_any = False
     for ep_url, s_key in endpoints:
         try:
-            r, skipped_cd = _http_get_with_provider_health(ep_url, s_key, timeout_sec)
-            if not skipped_cd and r is not None and r.ok and len((r.json() or {}).get("streams") or []) > 0:
+            r = requests.get(ep_url, timeout=timeout_sec)
+            if r.ok and len((r.json() or {}).get("streams") or []) > 0:
                 has_any = True
                 break
         except Exception:
             pass
-    with _STREAMS_CACHE_LOCK:
-        cache_store[cache_k] = {"has": has_any, "ts": now_ts}
-    return has_any, True
+    if has_any:
+        with _STREAMS_CACHE_LOCK:
+            cache_store[cache_k] = {"has": True, "ts": now_ts}
+        return True, True
+    return False, False
 
 
 def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, watched_ep_nums=None, max_workers=5):
@@ -2455,8 +2369,8 @@ def filter_episodes_with_streams_parallel(cfg, base_id, episodes, season_num, wa
             continue
         with _STREAMS_CACHE_LOCK:
             entry = cache_store.get(f"{clean_val(base_id)}:{season_num}:{en}")
-        if isinstance(entry, dict) and (now_ts - float(entry.get("ts") or 0.0)) < (STREAM_FOUND_TTL if entry.get("has") else STREAM_EMPTY_TTL):
-            results_by_num[en] = bool(entry.get("has"))
+        if isinstance(entry, dict) and entry.get("has") and (now_ts - float(entry.get("ts") or 0.0)) < STREAM_FOUND_TTL:
+            results_by_num[en] = True
             continue
         if en not in pending_nums:
             pending_nums.append(en)
@@ -2560,12 +2474,6 @@ def _find_target_episode_for_progress_show(cfg, series_id, title="", source="pel
     }
 
 
-def _close_progress_handle_and_open_seasons(seasons_url):
-    if HANDLE >= 0:
-        close_handle(succeeded=False)
-    xbmc.executebuiltin(f"ActivateWindow(10025,{seasons_url},return)")
-
-
 def open_progress_show_play(cfg, params):
     source = str(params.get("source") or "pelis").strip().lower()
     meta_type = str(params.get("meta_type") or "series").strip().lower()
@@ -2598,13 +2506,8 @@ def open_progress_show_play(cfg, params):
 
     raw_streams = _collect_raw_streams_for_target(
         cfg, "series", ep_info["media_id"], ep_info["media_id"],
-        str(ep_info["season"]), str(ep_info["episode"]), ignore_cooldown=False,
+        str(ep_info["season"]), str(ep_info["episode"]), ignore_cooldown=True,
     )
-    if not raw_streams:
-        raw_streams = _collect_raw_streams_for_target(
-            cfg, "series", ep_info["media_id"], ep_info["media_id"],
-            str(ep_info["season"]), str(ep_info["episode"]), ignore_cooldown=True,
-        )
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces para el episodio", xbmcgui.NOTIFICATION_INFO)
         if HANDLE >= 0:
@@ -2882,8 +2785,8 @@ def list_catalog_items(cfg, params):
     extra_args = {k: v for k, v in (("genre", active_genre), ("skip", current_skip if (supports_skip and current_skip > 0) else None)) if v is not None}
     cat_url = build_catalog_url(get_source_manifest_url(cfg, source), media_type, catalog_id, extra_args)
     try:
-        resp, skipped_cd = _http_get_with_provider_health(cat_url, source, TIMEOUT)
-        if skipped_cd or resp is None:
+        resp, _ = _http_get_with_provider_health(cat_url, source, TIMEOUT)
+        if resp is None:
             close_handle(succeeded=False)
             return
         payload = resp.json()
@@ -2916,10 +2819,6 @@ def list_catalog_items(cfg, params):
 def _search_single_provider(source_key, manifest_url, section, query):
     if not manifest_url:
         return []
-    in_cd, rem = is_provider_in_cooldown(source_key)
-    if in_cd:
-        diag(f"Búsqueda omitida en '{source_key}' por cooldown ({rem}s restantes).")
-        return []
     manifest, _ = fetch_manifest(manifest_url, source_key)
     cat_id = find_search_catalog_id(manifest, section)
     if not cat_id:
@@ -2931,8 +2830,8 @@ def _search_single_provider(source_key, manifest_url, section, query):
     search_endpoint = build_catalog_url(manifest_url, section, cat_id, {"search": query})
     log(f"Buscando en {source_key} ({section}): {search_endpoint}")
     try:
-        resp, skipped_cd = _http_get_with_provider_health(search_endpoint, source_key, TIMEOUT)
-        if skipped_cd or resp is None or int(resp.status_code or 0) == 404:
+        resp, _ = _http_get_with_provider_health(search_endpoint, source_key, TIMEOUT)
+        if resp is None or int(resp.status_code or 0) == 404:
             return []
         return [m for m in ((resp.json() or {}).get("metas") or []) if isinstance(m, dict)]
     except Exception as exc:
@@ -3075,8 +2974,8 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     for meta_url, s_key in urls_to_try:
         log(f"Consultando meta de serie: {meta_url}")
         try:
-            resp, skipped_cd = _http_get_with_provider_health(meta_url, s_key, 6.0)
-            if not skipped_cd and resp is not None and resp.ok:
+            resp, _ = _http_get_with_provider_health(meta_url, s_key, 6.0)
+            if resp is not None and resp.ok:
                 meta_obj = (resp.json() or {}).get("meta")
                 if isinstance(meta_obj, dict):
                     fallback_meta = fallback_meta or meta_obj
@@ -3317,8 +3216,8 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
     base_prefix_id, suffix = ":".join(parts[:2]) if len(parts) >= 2 else clean_id, (":" + ":".join(parts[2:]) if len(parts) > 2 else "")
     if clean_id.startswith("reborn:") and cfg.get("reborn_manifest_url"):
         try:
-            resp, skipped_cd = _http_get_with_provider_health(build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id), "reborn", 10)
-            if not skipped_cd and resp is not None and resp.ok:
+            resp, _ = _http_get_with_provider_health(build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id), "reborn", 10)
+            if resp is not None and resp.ok:
                 bridged = extract_pelis_compatible_id((resp.json() or {}).get("meta") or {}, "")
                 if bridged.startswith(("tt", "tmdb:")):
                     return f"{bridged}{suffix}"
@@ -3457,8 +3356,8 @@ def fetch_streams_from_endpoint(endpoint_url, provider_label, provider_code="", 
     s_key = (source_key or provider_label or "pelis").strip().lower()
     log(f"Consultando stream endpoint de {provider_label}: {endpoint_url}")
     try:
-        resp, skipped_cd = _http_get_with_provider_health(endpoint_url, s_key, TIMEOUT, ignore_cooldown=ignore_cooldown)
-        if skipped_cd or resp is None or int(resp.status_code or 0) == 404:
+        resp, _ = _http_get_with_provider_health(endpoint_url, s_key, TIMEOUT, ignore_cooldown=True)
+        if resp is None or int(resp.status_code or 0) == 404:
             return []
         streams = (resp.json() or {}).get("streams") or []
         return [dict(s, **({"_provider": provider_code} if provider_code else {})) for s in streams if isinstance(s, dict)]
