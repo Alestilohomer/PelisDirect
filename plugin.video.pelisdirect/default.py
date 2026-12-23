@@ -73,12 +73,12 @@ def main():
     elif action == "trakt_auth":
         if authorize_trakt_dialog(cfg):
             invalidate_trakt_db_mem()
-            sync_trakt_database(cfg, force_full=True)
+            sync_trakt_database(cfg)
             trigger_kodi_widgets_refresh(delay_ms=300, allow_container_refresh=False)
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_sync":
         invalidate_trakt_db_mem()
-        sync_trakt_database(cfg, force_full=True)
+        sync_trakt_database(cfg)
         notify(ADDON_NAME, "Trakt sincronizado", xbmcgui.NOTIFICATION_INFO)
         trigger_kodi_widgets_refresh(delay_ms=300, allow_container_refresh=False)
         close_handle(HANDLE, succeeded=False)
