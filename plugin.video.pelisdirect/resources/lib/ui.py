@@ -339,6 +339,23 @@ def apply_episode_counts_to_listitem(list_item, watched_count=0, total_count=0):
         pass
 
 
+def _build_catalog_label2(year_val, duration_sec, rating_val, clean_genres, is_watched, resume_info):
+    parts = []
+    if year_val > 0:
+        parts.append(str(year_val))
+    if duration_sec > 0:
+        parts.append(f"{max(1, int(round(duration_sec / 60.0)))} min")
+    if rating_val > 0.0:
+        parts.append(f"★ {rating_val:.1f}")
+    if clean_genres:
+        parts.append(" / ".join(clean_genres[:2]))
+    if isinstance(resume_info, dict) and float(resume_info.get("progress") or 0.0) > 0.0:
+        parts.append(f"{int(round(float(resume_info['progress'])))}%")
+    elif is_watched:
+        parts.append("Visto")
+    return " · ".join(parts)
+
+
 def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", clearlogo_url="", is_watched=False, resume_info=None, tmdb_info=None):
     if not isinstance(meta_obj, dict):
         return
@@ -350,8 +367,11 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
     duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta_obj)
     genres = meta_obj.get("genres") or meta_obj.get("genre") or t_info.get("genres") or []
     clean_genres = [str(g).strip() for g in genres if str(g).strip()] if isinstance(genres, list) else []
-    if clean_genres:
-        list_item.setLabel2(" / ".join(clean_genres[:3]))
+
+    label2 = _build_catalog_label2(year_val, duration_sec, rating_val, clean_genres, is_watched, resume_info)
+    if label2:
+        list_item.setLabel2(label2)
+
     info_tag = list_item.getVideoInfoTag()
     if title:
         info_tag.setTitle(title)
@@ -359,6 +379,10 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         info_tag.setPlot(plot)
     if year_val > 0:
         info_tag.setYear(year_val)
+        try:
+            info_tag.setPremiered(f"{year_val}-01-01")
+        except Exception:
+            pass
     if rating_val > 0.0:
         info_tag.setRating(rating_val)
     if clean_genres:
@@ -1465,7 +1489,7 @@ def play_media(handle, addon_url, cfg, params):
     dur_param = clean_val(params.get("duration_sec"))
     if direct_media_id:
         media_id = bridge_foreign_id_to_pelis(cfg, direct_media_id, meta_type, series_title or title)
-        media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if media_id.count(":") >= 3 else "movie")
+        media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if (meta_type in ("series", "tv", "show") or (season and episode) or media_id.count(":") >= 3) else "movie")
     else:
         log_ctx = _read_last_tmdbhelper_play_from_log()
         imdb_id = clean_val(params.get("imdb_id") or params.get("imdb")) or clean_val(log_ctx.get("imdb_id"))
@@ -1500,6 +1524,7 @@ def play_media(handle, addon_url, cfg, params):
             if choice == 0:
                 resume_start_sec = float(res_sec_val)
     raw_streams = collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id, season, episode)
+    log(f"play_media start handle={handle} type={media_type} id={media_id} direct={direct_media_id} streams={len(raw_streams or [])}")
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
         abort_resolved_play_silently(handle, poster, background, clearlogo, return_cb=_return_cb)
