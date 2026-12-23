@@ -465,7 +465,7 @@ def list_root_catalogs(handle, addon_url, cfg, force_refresh=False):
             li.setArt({"icon": main_logo, "thumb": main_logo, "fanart": main_logo})
         xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, params), li, isFolder=True)
     xbmcplugin.setContent(handle, "files")
-    close_handle(handle, succeeded=True, cache_to_disc=False)
+    close_handle(handle, succeeded=True, cache_to_disc=not force_refresh)
 
 
 def list_settings_menu(handle, addon_url, cfg):
@@ -517,7 +517,7 @@ def list_section_menu(handle, addon_url, cfg, params):
             li.setArt({"icon": logo, "thumb": logo, **({"fanart": logo} if use_fanart else {})})
         xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, qp), li, isFolder=True)
     xbmcplugin.setContent(handle, "files")
-    close_handle(handle, succeeded=True, cache_to_disc=False)
+    close_handle(handle, succeeded=True, cache_to_disc=True)
 
 
 def list_extra_catalogs(handle, addon_url, cfg, params):
@@ -564,7 +564,7 @@ def list_extra_catalogs(handle, addon_url, cfg, params):
     if added == 0:
         notify(ADDON_NAME, "Sin listas disponibles en este catálogo", xbmcgui.NOTIFICATION_INFO)
     xbmcplugin.setContent(handle, "files")
-    close_handle(handle, succeeded=True, cache_to_disc=False)
+    close_handle(handle, succeeded=True, cache_to_disc=True)
 
 
 def list_provider_catalogs(handle, addon_url, cfg, params):
@@ -587,7 +587,7 @@ def list_provider_catalogs(handle, addon_url, cfg, params):
         for cat in filtered:
             add_catalog_directory_item(handle, addon_url, cat, source, logo)
     xbmcplugin.setContent(handle, "files")
-    close_handle(handle, succeeded=True, cache_to_disc=False)
+    close_handle(handle, succeeded=True, cache_to_disc=True)
 
 
 def list_reborn_genres(handle, addon_url, cfg, params=None):
@@ -600,7 +600,7 @@ def list_reborn_genres(handle, addon_url, cfg, params=None):
         if isinstance(cat, dict) and str(cat.get("id") or "").strip() not in REBORN_SEARCH_IDS | REBORN_ROOT_IDS and normalize_section_type(cat.get("type")) == section:
             add_catalog_directory_item(handle, addon_url, cat, "reborn", logo)
     xbmcplugin.setContent(handle, "files")
-    close_handle(handle, succeeded=True, cache_to_disc=False)
+    close_handle(handle, succeeded=True, cache_to_disc=True)
 
 
 def list_genre_folder(handle, addon_url, cfg, params):
@@ -627,7 +627,7 @@ def list_genre_folder(handle, addon_url, cfg, params):
             li.setArt({"icon": logo, "thumb": logo, "fanart": logo})
         xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "catalog", "source": s_key, "type": c_type, "id": c_id, "genre": g_name, "sort_recent": "1"}), li, isFolder=True)
     xbmcplugin.setContent(handle, "files")
-    close_handle(handle, succeeded=True, cache_to_disc=False)
+    close_handle(handle, succeeded=True, cache_to_disc=True)
 
 
 def extract_best_trakt_id(ids_obj):
