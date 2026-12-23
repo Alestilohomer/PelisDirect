@@ -61,7 +61,30 @@ def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""
     return art
 
 
-def abort_resolved_play_silently(handle, poster="", background="", clearlogo=""):
+def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_base_id, season, title, poster, background, clearlogo):
+    if not series_id or parse_int_safe(season, 0) <= 0:
+        return
+    if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
+        return
+    url = build_plugin_url(addon_url, {
+        "action": "episodes",
+        "source": source or "pelis",
+        "meta_type": meta_type or "series",
+        "series_id": series_id,
+        "pelis_base_id": pelis_base_id or "",
+        "season": str(int(season)),
+        "title": title or "Serie",
+        "poster": poster or "",
+        "background": background or "",
+        "clearlogo": clearlogo or "",
+    })
+    try:
+        xbmc.executebuiltin(f"Container.Update({url},replace)")
+    except Exception:
+        pass
+
+
+def abort_resolved_play_silently(handle, poster="", background="", clearlogo="", return_cb=None):
     if handle >= 0:
         try:
             li = xbmcgui.ListItem(path="")
@@ -83,6 +106,8 @@ def abort_resolved_play_silently(handle, poster="", background="", clearlogo="")
                 break
     except Exception:
         pass
+    if callable(return_cb):
+        return_cb()
 
 
 def configure_dialog(prompt_if_missing=False):
@@ -444,7 +469,52 @@ def _add_next_page_item(handle, next_url, next_offset):
     xbmcplugin.addDirectoryItem(handle, next_url, xbmcgui.ListItem(label=f"Página siguiente » ({next_offset + 1}+)"), isFolder=True)
 
 
-def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None):
+def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source="pelis", meta_type="series"):
+    """Devuelve (season, episode, ep_id, ep_title, duration_sec) en playback o siguiente no visto."""
+    pb_map = get_trakt_playback_map(cfg) if get_trakt_access_token(cfg, False) else {}
+    clean_mid = clean_val(series_id)
+    clean_imdb = clean_val(imdb_id)
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    prefixes = ([f"{clean_imdb}:"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:"] if clean_tmdb else [])
+    best_pb = None
+    for k, rec in (pb_map or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        pct = float(rec.get("progress") or 0.0)
+        if not (0.5 <= pct < 90.0):
+            continue
+        if any(str(k).startswith(p) for p in prefixes):
+            parts = str(k).split(":")
+            if len(parts) >= 3 and parts[-2].isdigit() and parts[-1].isdigit():
+                pair = (int(parts[-2]), int(parts[-1]))
+                if best_pb is None or pair > best_pb:
+                    best_pb = pair
+
+    meta = fetch_series_meta(cfg, clean_mid, source, meta_type or "series", title)
+    resolved_base = extract_pelis_compatible_id(meta, clean_mid)
+    default_dur = extract_duration_seconds(meta)
+    vids = sorted(
+        [v for v in (meta.get("videos") or []) if isinstance(v, dict) and parse_int_safe(v.get("season"), 0) > 0 and parse_int_safe(v.get("episode"), 0) > 0 and is_aired_date(str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip(), False)],
+        key=lambda v: (parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)),
+    )
+    if best_pb:
+        sn, en = best_pb
+        matched = next((v for v in vids if parse_int_safe(v.get("season"), 0) == sn and parse_int_safe(v.get("episode"), 0) == en), {})
+        ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
+        raw_t = str(matched.get("title") or matched.get("name") or f"Episodio {en}").strip()
+        return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(matched) or default_dur
+
+    for v in vids:
+        sn, en = parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)
+        wf = is_item_watched_in_trakt(cfg, resolved_base or clean_mid, clean_imdb, clean_tmdb, title, True, sn, en)
+        if not wf:
+            ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
+            raw_t = str(v.get("title") or v.get("name") or f"Episodio {en}").strip()
+            return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(v) or default_dur
+    return None
+
+
+def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None, from_progress=False):
     deduped = _dedupe_metas(metas)
     limited_metas = deduped[:limit] if (isinstance(limit, int) and limit > 0) else deduped
     tmdb_by_idx = enrich_metas_with_tmdb(limited_metas, default_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
@@ -479,6 +549,21 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         if is_series:
             apply_episode_counts_to_listitem(li, show_watched_eps, show_total_eps)
             add_trakt_context_menu(addon_url, li, extract_pelis_compatible_id(meta, item_id), "series", base_title)
+            if from_progress:
+                nxt = _find_next_episode_to_watch(cfg, item_id, imdb_id, tmdb_id, orig_title, source, item_type)
+                if nxt:
+                    sn, en, ep_id, disp_lbl, ep_dur = nxt
+                    li.setProperty("IsPlayable", "true")
+                    xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {
+                        "action": "play", "source": source, "meta_type": item_type, "media_type": "series",
+                        "media_id": ep_id, "series_id": item_id, "pelis_base_id": extract_pelis_compatible_id(meta, item_id),
+                        "title": f"{base_title} ({disp_lbl})", "series_title": base_title,
+                        "season": str(sn), "episode": str(en), "duration_sec": str(ep_dur) if ep_dur > 0 else "",
+                        "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url,
+                        "return_to_season": "1",
+                    }), li, isFolder=False)
+                    count += 1
+                    continue
             xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "seasons", "source": source, "meta_type": item_type, "series_id": item_id, "title": base_title, "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=True)
         else:
             add_trakt_context_menu(addon_url, li, extract_pelis_compatible_id(meta, item_id), "movie", base_title)
@@ -486,35 +571,6 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
             xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "play", "source": source, "meta_type": item_type, "media_type": "movie", "media_id": item_id, "title": base_title, "year": str(year_val) if year_val > 0 else "", "duration_sec": str(duration_sec) if duration_sec > 0 else "", "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url}), li, isFolder=False)
         count += 1
     return count
-
-
-def _collect_recent_show_history_map(cfg, limit=100):
-    """Devuelve {clave_serie: max_watched_at_iso} desde /users/me/history/shows."""
-    hist = trakt_request("GET", "/users/me/history/shows", cfg, {"page": "1", "limit": str(limit)}, auth_required=True, notify_missing=False, timeout_sec=5.0)
-    out = {}
-    if not isinstance(hist, list):
-        return out
-    for entry in hist:
-        if not isinstance(entry, dict):
-            continue
-        ts = str(entry.get("watched_at") or "").strip()
-        if not ts:
-            continue
-        show = entry.get("show") or {}
-        ids = show.get("ids") or {}
-        title = str(show.get("title") or "").strip()
-        imdb_val = str(ids.get("imdb") or "").strip()
-        tmdb_num = re.sub(r"\D", "", str(ids.get("tmdb") or ""))
-        trakt_num = re.sub(r"\D", "", str(ids.get("trakt") or ""))
-        for k in (
-            ([imdb_val] if imdb_val else [])
-            + ([f"tmdb:{tmdb_num}"] if tmdb_num else [])
-            + ([f"trakt:{trakt_num}"] if trakt_num else [])
-            + ([f"title:{normalize_title_key(title)}"] if normalize_title_key(title) else [])
-        ):
-            if ts > out.get(k, ""):
-                out[k] = ts
-    return out
 
 
 def list_trakt_progress(handle, addon_url, cfg, params=None):
@@ -529,7 +585,6 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
     sp = db.get("shows_progress") or {}
     sw = db.get("show_watched") or {}
     pb_map = db.get("playback") or {}
-    recent_hist = _collect_recent_show_history_map(cfg, limit=120)
 
     def _lookup_keys(media_id, imdb_val, tmdb_num, trakt_num, title_val):
         keys = []
@@ -566,19 +621,13 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         completed = parse_int_safe(prog_rec.get("completed"), 0)
         aired = parse_int_safe(prog_rec.get("aired"), 0)
         watched_cnt = max([completed] + [parse_int_safe(sw.get(k), 0) for k in keys])
-        has_pb = has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid)
-
-        last_watched = str(entry.get("last_watched_at") or "").strip()
-        last_hist = max([recent_hist.get(k, "") for k in keys] + [""])
-        sort_ts = max(last_watched, last_hist)
+        has_own_pb = has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid)
 
         is_completed_show = (aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0)
-        # Revisualización activa: serie ya completada con reproducción parcial actual o historial reciente posterior
-        is_rewatching = is_completed_show and (has_pb or (bool(last_hist) and last_hist >= last_watched and bool(pb_map)))
-
-        if is_completed_show and not is_rewatching:
+        if is_completed_show and not has_own_pb:
             continue
 
+        sort_ts = str(entry.get("last_watched_at") or "").strip()
         active_rows.append((sort_ts, sid, title, year, tmdb_num, imdb_val))
 
     active_rows.sort(key=lambda r: r[0], reverse=True)
@@ -602,7 +651,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
             "releaseInfo": year or t_sum.get("year") or "",
             "runtime": t_sum.get("runtime") or "", "imdbRating": t_sum.get("rating") or "",
         })
-    render_metas_directory(handle, addon_url, cfg, metas, "series", "pelis", limit=PAGE_SIZE)
+    render_metas_directory(handle, addon_url, cfg, metas, "series", "pelis", limit=PAGE_SIZE, from_progress=True)
     if (offset + PAGE_SIZE) < len(active_rows):
         _add_next_page_item(
             handle,
@@ -872,13 +921,27 @@ def list_series_seasons(handle, addon_url, cfg, params):
         notify(ADDON_NAME, "No se encontraron temporadas estrenadas", xbmcgui.NOTIFICATION_INFO)
         close_handle(handle, succeeded=False)
         return
+
+    toggle_state = (int(time.time()) // 4) % 2 == 1
+    try:
+        xbmcgui.Window(10000).setProperty("PelisDirect.SeasonAlt", "1" if toggle_state else "0")
+    except Exception:
+        pass
+
     for s_num in seasons_found:
         s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
-        air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()
+        air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()[:10]
         ep_total = aired_season_eps.get(s_num) or parse_int_safe(s_info.get("episode_count"), 0)
         s_poster = str(s_info.get("poster") or poster).strip()
         s_watched_cnt = max(get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num), get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num))
-        li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=" · ".join(p for p in (air_date[:10], f"{ep_total} episodios" if ep_total > 0 else "") if p))
+        ratio_lbl = f"{s_watched_cnt}/{ep_total}" if ep_total > 0 else f"{s_watched_cnt}/?"
+        if toggle_state:
+            sub_lbl = ratio_lbl if s_watched_cnt > 0 or ep_total > 0 else air_date
+        else:
+            sub_lbl = air_date or ratio_lbl
+        li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=sub_lbl)
+        li.setProperty("SeasonAirDate", air_date)
+        li.setProperty("SeasonWatchedRatio", ratio_lbl)
         info_tag = li.getVideoInfoTag()
         info_tag.setTitle(f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0")
         info_tag.setTvShowTitle(series_title_es)
@@ -946,12 +1009,14 @@ def list_season_episodes(handle, addon_url, cfg, params):
     for ep in episodes:
         en = parse_int_safe(ep.get("episode"), 0)
         raw_title = str(ep.get("title") or ep.get("name") or f"Episodio {en}").strip()
+        rel_date = str(ep.get("released") or ep.get("firstAired") or ep.get("air_date") or "").strip()[:10]
+        ep_rating = extract_rating_value(ep)
         ep_id = f"{resolved_base_id}:{target_season}:{en}" if (resolved_base_id.startswith(("tt", "tmdb:")) and en > 0) else str(ep.get("id") or f"{series_id}:{target_season}:{en}").strip()
         duration_sec = extract_duration_seconds(ep) or default_ep_duration
         ep_resume = get_trakt_resume_info(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, True, target_season, en, duration_sec)
         ep_watched = bool(watched_by_ep_num.get(en, False)) and not ep_resume
         display_label = f"{target_season}x{en:02d} - {raw_title}" if en > 0 else raw_title
-        li = xbmcgui.ListItem(label=display_label)
+        li = xbmcgui.ListItem(label=display_label, label2=rel_date)
         li.setProperty("IsPlayable", "true")
         info_tag = li.getVideoInfoTag()
         info_tag.setTitle(display_label)
@@ -959,6 +1024,12 @@ def list_season_episodes(handle, addon_url, cfg, params):
         info_tag.setSeason(target_season)
         if en > 0:
             info_tag.setEpisode(en)
+        if rel_date:
+            try:
+                info_tag.setFirstAired(rel_date)
+            except Exception:
+                pass
+        info_tag.setRating(ep_rating if ep_rating > 0.0 else 0.0)
         if sanitize_plot_text(ep.get("overview") or ""):
             info_tag.setPlot(sanitize_plot_text(ep.get("overview") or ""))
         if duration_sec > 0:
@@ -982,7 +1053,15 @@ def list_season_episodes(handle, addon_url, cfg, params):
         art = build_art_dict(poster=poster, background=background, clearlogo=clearlogo, thumb=str(ep.get("thumbnail") or poster or background).strip())
         if art:
             li.setArt(art)
-        xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "play", "source": source, "meta_type": meta_type, "media_type": "series", "media_id": ep_id, "title": f"{series_title_es} ({display_label})", "series_title": series_title_es, "season": str(target_season), "episode": str(en), "duration_sec": str(duration_sec) if duration_sec > 0 else "", "poster": poster, "background": background, "clearlogo": clearlogo}), li, isFolder=False)
+        xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {
+            "action": "play", "source": source, "meta_type": meta_type, "media_type": "series",
+            "media_id": ep_id, "series_id": series_id, "pelis_base_id": resolved_base_id,
+            "title": f"{series_title_es} ({display_label})", "series_title": series_title_es,
+            "season": str(target_season), "episode": str(en),
+            "duration_sec": str(duration_sec) if duration_sec > 0 else "",
+            "poster": poster, "background": background, "clearlogo": clearlogo,
+            "return_to_season": "1",
+        }), li, isFolder=False)
     xbmcplugin.addSortMethod(handle, xbmcplugin.SORT_METHOD_NONE)
     xbmcplugin.setContent(handle, "episodes")
     close_handle(handle, succeeded=True, cache_to_disc=False)
@@ -1064,7 +1143,7 @@ def _find_next_episode_info(cfg, media_id="", series_title="", season=0, episode
     return {"media_id": next_ep_id, "season": next_s, "episode": next_e, "display_label": disp_ep, "full_title": f"{clean_s_title} ({disp_ep})" if clean_s_title else disp_ep, "series_title": clean_s_title, "duration_sec": extract_duration_seconds(next_v) or extract_duration_seconds(meta)}
 
 
-def _prompt_next_episode_countdown(addon_url, cfg, next_info, source="pelis", meta_type="series", poster="", background="", clearlogo=""):
+def _prompt_next_episode_countdown(addon_url, cfg, next_info, source="pelis", meta_type="series", poster="", background="", clearlogo="", return_cb=None):
     if not isinstance(next_info, dict):
         return
     xbmc.sleep(500)
@@ -1104,6 +1183,8 @@ def _prompt_next_episode_countdown(addon_url, cfg, next_info, source="pelis", me
         pass
     if cancelled:
         cancel_event.set()
+        if callable(return_cb):
+            return_cb()
         return
     deadline = time.time() + 4.0
     while not prefetch_done.is_set() and time.time() < deadline:
@@ -1118,6 +1199,8 @@ def _prompt_next_episode_countdown(addon_url, cfg, next_info, source="pelis", me
     streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
     idx = xbmcgui.Dialog().select(f"Selecciona enlace: {full_next_title}", [format_stream_label(s) for s in streams])
     if idx < 0:
+        if callable(return_cb):
+            return_cb()
         return
     final_url = resolve_stream_target(streams[idx], cfg.get("ad_apikey") or "", bool(cfg.get("resolve_unrestricted")))
     if not final_url:
@@ -1130,7 +1213,7 @@ def _prompt_next_episode_countdown(addon_url, cfg, next_info, source="pelis", me
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
         nxt = _find_next_episode_info(cfg, next_media_id, clean_s_title, next_s, next_e, source, meta_type or "series")
-        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo)) if nxt else None
+        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo, return_cb=return_cb)) if nxt else return_cb
         monitor_playback_for_trakt(cfg, bridged_id, "series", full_next_title, next_s, next_e, 0.0, next_cb)
     xbmc.Player().play(final_url, item)
 
@@ -1198,6 +1281,19 @@ def play_media(handle, addon_url, cfg, params):
     poster, background, clearlogo = clean_val(params.get("poster")), clean_val(params.get("background")), clean_val(params.get("clearlogo"))
     year_param = clean_val(params.get("year"))
     source = clean_val(params.get("source")).lower() or "pelis"
+    series_id_param = clean_val(params.get("series_id"))
+    pelis_base_param = clean_val(params.get("pelis_base_id"))
+    return_to_season = str(params.get("return_to_season") or "") == "1"
+
+    def _return_cb():
+        if return_to_season and series_id_param and clean_val(params.get("season")):
+            _return_to_season_episodes(
+                addon_url, source, clean_val(params.get("meta_type")) or "series",
+                series_id_param, pelis_base_param, clean_val(params.get("season")),
+                clean_val(params.get("series_title")) or clean_val(params.get("title")),
+                poster, background, clearlogo,
+            )
+
     if not cfg["manifest_url"] and not cfg["reborn_manifest_url"]:
         cfg = configure_dialog(True)
     if not cfg or (not cfg["manifest_url"] and not cfg["reborn_manifest_url"]):
@@ -1241,23 +1337,23 @@ def play_media(handle, addon_url, cfg, params):
             res_sec_val = (float(res_info["progress"]) / 100.0) * float(known_duration_sec or (5400 if media_type == "movie" else 2700))
             choice = xbmcgui.Dialog().select(title or "Reanudar reproducción", [f"Reanudar desde {format_seconds_hhmmss(res_sec_val)}", "Empezar desde el principio"])
             if choice < 0:
-                abort_resolved_play_silently(handle, poster, background, clearlogo)
+                abort_resolved_play_silently(handle, poster, background, clearlogo, return_cb=_return_cb)
                 return
             if choice == 0:
                 resume_start_sec = float(res_sec_val)
     raw_streams = collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id, season, episode)
     if not raw_streams:
         notify(ADDON_NAME, "No se encontraron enlaces", xbmcgui.NOTIFICATION_INFO)
-        abort_resolved_play_silently(handle, poster, background, clearlogo)
+        abort_resolved_play_silently(handle, poster, background, clearlogo, return_cb=_return_cb)
         return
     streams = sorted(raw_streams, key=extract_stream_size_bytes, reverse=True)
     idx = xbmcgui.Dialog().select(f"Selecciona enlace: {title or 'PelisDirect'}", [format_stream_label(s) for s in streams])
     if idx < 0:
-        abort_resolved_play_silently(handle, poster, background, clearlogo)
+        abort_resolved_play_silently(handle, poster, background, clearlogo, return_cb=_return_cb)
         return
     final_url = resolve_stream_target(streams[idx], cfg["ad_apikey"], cfg["resolve_unrestricted"])
     if not final_url:
-        abort_resolved_play_silently(handle, poster, background, clearlogo)
+        abort_resolved_play_silently(handle, poster, background, clearlogo, return_cb=_return_cb)
         return
     item = xbmcgui.ListItem(label=title or "PelisDirect", path=final_url)
     item.setPath(final_url)
@@ -1276,7 +1372,7 @@ def play_media(handle, addon_url, cfg, params):
         item.setArt(art)
     if get_trakt_access_token(cfg, False):
         nxt = _find_next_episode_info(cfg, media_id, series_title or title, season, episode, source, meta_type or "series") if (media_type == "series" and parse_int_safe(season, 0) > 0 and parse_int_safe(episode, 0) > 0) else None
-        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo)) if nxt else None
+        next_cb = (lambda: _prompt_next_episode_countdown(addon_url, cfg, nxt, source, meta_type or "series", poster, background, clearlogo, return_cb=_return_cb)) if nxt else _return_cb
         monitor_playback_for_trakt(cfg, media_id, media_type, series_title or title, season, episode, resume_start_sec, next_cb)
     if handle >= 0:
         xbmcplugin.setResolvedUrl(handle, True, item)
