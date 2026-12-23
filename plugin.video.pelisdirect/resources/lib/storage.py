@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import threading
@@ -53,6 +54,7 @@ KODI_LOG_PATH = os.path.join(xbmcvfs.translatePath("special://logpath/"), "kodi.
 DEFAULT_CONFIG = {
     "manifest_url": "",
     "reborn_manifest_url": "",
+    "extra_catalog_urls": [],
     "ad_apikey": "",
     "resolve_unrestricted": False,
     "show_filter_in_catalogs": False,
@@ -141,6 +143,24 @@ def atomic_write_json(target_path, data):
                 pass
 
 
+def normalize_extra_catalog_urls(raw_urls):
+    if not isinstance(raw_urls, list):
+        return []
+    cleaned, seen = [], set()
+    for item in raw_urls:
+        url = str(item or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        cleaned.append(url)
+    return cleaned
+
+
+def extra_catalog_source_key(url):
+    digest = hashlib.sha1(str(url or "").strip().encode("utf-8")).hexdigest()[:8]
+    return f"extra_{digest}"
+
+
 def sync_from_kodi_settings(cfg):
     try:
         addon = xbmcaddon.Addon(ADDON_ID)
@@ -168,6 +188,8 @@ def load_config():
             if isinstance(data, dict):
                 cfg["manifest_url"] = str(data.get("manifest_url") or data.get("pelis_manifest_url") or data.get("pelis_url") or "").strip()
                 cfg["reborn_manifest_url"] = str(data.get("reborn_manifest_url") or data.get("reborn_url") or "").strip()
+                raw_extras = data.get("extra_catalog_urls") if "extra_catalog_urls" in data else data.get("extra_manifest_urls")
+                cfg["extra_catalog_urls"] = normalize_extra_catalog_urls(raw_extras or [])
                 cfg["ad_apikey"] = str(data.get("ad_apikey") or data.get("alldebrid_apikey") or data.get("apikey") or "").strip()
                 cfg["resolve_unrestricted"] = bool(data.get("resolve_unrestricted", False))
                 cfg["show_filter_in_catalogs"] = bool(data.get("show_filter_in_catalogs", False))
@@ -188,6 +210,7 @@ def save_config(cfg):
     clean_cfg = {
         "manifest_url": str(cfg.get("manifest_url") or "").strip(),
         "reborn_manifest_url": str(cfg.get("reborn_manifest_url") or "").strip(),
+        "extra_catalog_urls": normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or []),
         "ad_apikey": str(cfg.get("ad_apikey") or "").strip(),
         "resolve_unrestricted": bool(cfg.get("resolve_unrestricted", False)),
         "show_filter_in_catalogs": bool(cfg.get("show_filter_in_catalogs", False)),
