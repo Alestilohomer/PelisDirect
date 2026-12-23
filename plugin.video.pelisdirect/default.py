@@ -1,4 +1,5 @@
 import sys
+import threading
 import urllib.parse
 import xbmc
 import xbmcaddon
@@ -31,6 +32,52 @@ def parse_query_params(raw_query):
         q = q[1:]
     parsed = urllib.parse.parse_qs(q, keep_blank_values=True)
     return {k: (v[0] if isinstance(v, list) and v else "") for k, v in parsed.items()}
+
+
+def _run_trakt_sync_with_progress(cfg, title="Sincronizando Trakt"):
+    invalidate_trakt_db_mem()
+    dlg = xbmcgui.DialogProgressBG()
+    try:
+        dlg.create(ADDON_NAME, title)
+    except Exception:
+        dlg = None
+
+    done = threading.Event()
+    err_holder = []
+
+    def _worker():
+        try:
+            sync_trakt_database(cfg)
+        except Exception as exc:
+            err_holder.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    pct = 5
+    while not done.is_set():
+        if dlg is not None:
+            try:
+                dlg.update(min(95, pct), "Descargando historial, progreso y watchlist...")
+            except Exception:
+                pass
+        pct = min(95, pct + 7)
+        xbmc.sleep(350)
+
+    if dlg is not None:
+        try:
+            dlg.update(100, "Trakt sincronizado")
+            xbmc.sleep(250)
+            dlg.close()
+        except Exception:
+            pass
+
+    if err_holder:
+        log(f"Error en sync_trakt_database: {err_holder[0]}", xbmc.LOGERROR)
+        notify(ADDON_NAME, "Error sincronizando Trakt", xbmcgui.NOTIFICATION_ERROR)
+    else:
+        notify(ADDON_NAME, "Trakt sincronizado", xbmcgui.NOTIFICATION_INFO)
+    trigger_kodi_widgets_refresh(delay_ms=300, allow_container_refresh=False)
 
 
 def main():
@@ -72,15 +119,10 @@ def main():
         list_trakt_user_lists(HANDLE, ADDON_URL, cfg, params)
     elif action == "trakt_auth":
         if authorize_trakt_dialog(cfg):
-            invalidate_trakt_db_mem()
-            sync_trakt_database(cfg)
-            trigger_kodi_widgets_refresh(delay_ms=300, allow_container_refresh=False)
+            _run_trakt_sync_with_progress(cfg, "Sincronizando Trakt tras vincular...")
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_sync":
-        invalidate_trakt_db_mem()
-        sync_trakt_database(cfg)
-        notify(ADDON_NAME, "Trakt sincronizado", xbmcgui.NOTIFICATION_INFO)
-        trigger_kodi_widgets_refresh(delay_ms=300, allow_container_refresh=False)
+        _run_trakt_sync_with_progress(cfg, "Sincronizando Trakt...")
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_set_watched":
         watched_val = str(params.get("watched") or "1").strip() in ("1", "true", "yes")
