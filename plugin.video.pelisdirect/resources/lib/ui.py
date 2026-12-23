@@ -379,10 +379,6 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         info_tag.setPlot(plot)
     if year_val > 0:
         info_tag.setYear(year_val)
-        try:
-            info_tag.setPremiered(f"{year_val}-01-01")
-        except Exception:
-            pass
     if rating_val > 0.0:
         info_tag.setRating(rating_val)
     if clean_genres:
@@ -1460,6 +1456,7 @@ def _hydrate_playback_artwork_and_meta(media_id, is_series, title, year_str, dur
 
 
 def play_media(handle, addon_url, cfg, params):
+    log(f"play_media enter handle={handle} params={params}")
     poster, background, clearlogo = clean_val(params.get("poster")), clean_val(params.get("background")), clean_val(params.get("clearlogo"))
     year_param = clean_val(params.get("year"))
     source = clean_val(params.get("source")).lower() or "pelis"
@@ -1489,7 +1486,7 @@ def play_media(handle, addon_url, cfg, params):
     dur_param = clean_val(params.get("duration_sec"))
     if direct_media_id:
         media_id = bridge_foreign_id_to_pelis(cfg, direct_media_id, meta_type, series_title or title)
-        media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if (meta_type in ("series", "tv", "show") or (season and episode) or media_id.count(":") >= 3) else "movie")
+        media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if media_id.count(":") >= 3 else "movie")
     else:
         log_ctx = _read_last_tmdbhelper_play_from_log()
         imdb_id = clean_val(params.get("imdb_id") or params.get("imdb")) or clean_val(log_ctx.get("imdb_id"))
