@@ -131,17 +131,34 @@ def _pick_best_clearlogo_path(logos):
         if not fp:
             continue
         lang = str(lg.get("iso_639_1") or "").strip().lower()
+        country = str(lg.get("iso_3166_1") or "").strip().upper()
         vote = float(lg.get("vote_average") or 0.0) if str(lg.get("vote_average") or "").strip() else 0.0
         aspect = float(lg.get("aspect_ratio") or 0.0) if str(lg.get("aspect_ratio") or "").strip() else 0.0
-        valid.append((fp, lang, vote, aspect))
+        aspect_ok = 1 if 1.5 <= aspect <= 5.0 else 0
+        valid.append((fp, lang, country, vote, aspect_ok))
     if not valid:
         return ""
-    for pref in (("es", "es-es"), ("en",)):
-        sub = [x for x in valid if x[1] in pref]
-        if sub:
-            sub.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
-            return sub[0][0]
-    valid.sort(key=lambda x: (x[2], 1 if 1.5 <= x[3] <= 5.0 else 0), reverse=True)
+
+    # 1) Español de España (si hay marca ES)
+    es_spain = [x for x in valid if x[1] in ("es", "es-es") and x[2] == "ES"]
+    if es_spain:
+        es_spain.sort(key=lambda x: (x[4], x[3]), reverse=True)
+        return es_spain[0][0]
+
+    # 2) Resto de español (latino / neutro)
+    es_other = [x for x in valid if x[1] in ("es", "es-es", "es-419", "es-mx")]
+    if es_other:
+        es_other.sort(key=lambda x: (x[4], x[3]), reverse=True)
+        return es_other[0][0]
+
+    # 3) Inglés
+    en_logos = [x for x in valid if x[1] in ("en", "en-us", "en-gb")]
+    if en_logos:
+        en_logos.sort(key=lambda x: (x[4], x[3]), reverse=True)
+        return en_logos[0][0]
+
+    # 4) Cualquier otro logo disponible
+    valid.sort(key=lambda x: (x[4], x[3]), reverse=True)
     return valid[0][0]
 
 
