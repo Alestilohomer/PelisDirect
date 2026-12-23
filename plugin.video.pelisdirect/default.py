@@ -2,7 +2,6 @@ import sys
 import threading
 import urllib.parse
 import xbmc
-import xbmcaddon
 import xbmcgui
 from resources.lib.storage import (
     ADDON_ID, ADDON_NAME, close_handle, load_config, log, notify,
@@ -34,22 +33,22 @@ def parse_query_params(raw_query):
     return {k: (v[0] if isinstance(v, list) and v else "") for k, v in parsed.items()}
 
 
-def _run_trakt_sync_with_progress(cfg, title="Sincronizando Trakt"):
+def run_trakt_sync_dialog(cfg, header_title="Sincronizando Trakt"):
     invalidate_trakt_db_mem()
     dlg = xbmcgui.DialogProgressBG()
     try:
-        dlg.create(ADDON_NAME, title)
+        dlg.create(ADDON_NAME, header_title)
     except Exception:
         dlg = None
 
     done = threading.Event()
-    err_holder = []
+    errors = []
 
     def _worker():
         try:
             sync_trakt_database(cfg)
         except Exception as exc:
-            err_holder.append(exc)
+            errors.append(exc)
         finally:
             done.set()
 
@@ -72,8 +71,8 @@ def _run_trakt_sync_with_progress(cfg, title="Sincronizando Trakt"):
         except Exception:
             pass
 
-    if err_holder:
-        log(f"Error en sync_trakt_database: {err_holder[0]}", xbmc.LOGERROR)
+    if errors:
+        log(f"Error en sync_trakt_database: {errors[0]}", xbmc.LOGERROR)
         notify(ADDON_NAME, "Error sincronizando Trakt", xbmcgui.NOTIFICATION_ERROR)
     else:
         notify(ADDON_NAME, "Trakt sincronizado", xbmcgui.NOTIFICATION_INFO)
@@ -119,10 +118,10 @@ def main():
         list_trakt_user_lists(HANDLE, ADDON_URL, cfg, params)
     elif action == "trakt_auth":
         if authorize_trakt_dialog(cfg):
-            _run_trakt_sync_with_progress(cfg, "Sincronizando Trakt tras vincular...")
+            run_trakt_sync_dialog(cfg, "Sincronizando Trakt tras vincular...")
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_sync":
-        _run_trakt_sync_with_progress(cfg, "Sincronizando Trakt...")
+        run_trakt_sync_dialog(cfg, "Sincronizando Trakt...")
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_set_watched":
         watched_val = str(params.get("watched") or "1").strip() in ("1", "true", "yes")
