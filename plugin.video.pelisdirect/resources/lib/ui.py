@@ -158,6 +158,13 @@ def extract_catalog_name_from_url(url):
     return cleaned.title() if cleaned else "Catálogo extra"
 
 
+def _resolve_extra_catalog_label(extra_url, extra_manifest):
+    manifest_name = str((extra_manifest or {}).get("name") or "").strip()
+    if manifest_name:
+        return manifest_name
+    return extract_catalog_name_from_url(extra_url)
+
+
 def _manifest_has_section_catalogs(manifest, section):
     for cat in (manifest.get("catalogs") or []):
         if not isinstance(cat, dict):
@@ -469,7 +476,7 @@ def list_section_menu(handle, addon_url, cfg, params):
     for idx, extra_url in enumerate(normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or [])):
         extra_manifest, _ = fetch_manifest(extra_url, extra_catalog_source_key(extra_url))
         if _manifest_has_section_catalogs(extra_manifest, section):
-            extra_label = extract_catalog_name_from_url(extra_url)
+            extra_label = _resolve_extra_catalog_label(extra_url, extra_manifest)
             extra_logo = str(extra_manifest.get("logo") or pelis_logo).strip()
             entries.append((extra_label, {"action": "extra_catalogs", "extra_idx": str(idx), "section": section}, extra_logo, True))
     if is_series:
@@ -496,12 +503,16 @@ def list_extra_catalogs(handle, addon_url, cfg, params):
     extras = normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or [])
     extra_idx = parse_int_safe(params.get("extra_idx"), -1)
     if extra_idx < 0 or extra_idx >= len(extras):
+        log(f"extra_catalogs índice fuera de rango: idx={extra_idx} total={len(extras)}", xbmc.LOGWARNING)
+        notify(ADDON_NAME, "Catálogo extra no encontrado", xbmcgui.NOTIFICATION_WARNING)
         close_handle(handle, succeeded=False)
         return
     extra_url = extras[extra_idx]
     src_key = extra_catalog_source_key(extra_url)
-    manifest, _ = fetch_manifest(extra_url, src_key)
+    manifest, ok = fetch_manifest(extra_url, src_key)
+    log(f"extra_catalogs idx={extra_idx} ok={ok} url={extra_url}")
     logo = str(manifest.get("logo") or "").strip()
+    added = 0
     for cat in (manifest.get("catalogs") or []):
         if not isinstance(cat, dict):
             continue
@@ -525,6 +536,9 @@ def list_extra_catalogs(handle, addon_url, cfg, params):
             li,
             isFolder=True,
         )
+        added += 1
+    if added == 0:
+        notify(ADDON_NAME, "Sin listas disponibles en este catálogo", xbmcgui.NOTIFICATION_INFO)
     xbmcplugin.setContent(handle, "files")
     close_handle(handle, succeeded=True, cache_to_disc=True)
 
