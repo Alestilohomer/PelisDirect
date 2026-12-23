@@ -20,9 +20,8 @@ from .storage import (
     ADDON_NAME, ARTWORK_CACHE_TTL, KODI_LOG_PATH, PAGE_SIZE,
     REBORN_ROOT_IDS, REBORN_SEARCH_IDS, TIMEOUT, TRAKT_PAGE_LIMIT,
     build_plugin_url, close_handle, extra_catalog_source_key,
-    http_get_with_provider_health, is_provider_in_cooldown, log,
-    normalize_extra_catalog_urls, notify, save_config,
-    trigger_kodi_widgets_refresh,
+    http_get_with_provider_health, log, normalize_extra_catalog_urls,
+    notify, save_config, trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
     enrich_metas_with_tmdb, extract_imdb_id, extract_tmdb_id,
@@ -686,7 +685,50 @@ def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source=
     return None
 
 
-def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None, from_progress=False):
+def _parse_iso_timestamp_safe(ts_str):
+    raw = str(ts_str or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        from datetime import datetime, timezone
+        norm = raw.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _is_returning_series_meta(meta_obj, tmdb_info):
+    for src in (tmdb_info or {}, meta_obj or {}):
+        if not isinstance(src, dict):
+            continue
+        status = str(src.get("status") or src.get("tv_status") or "").strip().lower()
+        if any(k in status for k in ("returning", "regreso", "retorno", "continuing", "en emisión")):
+            return True
+        if bool(src.get("in_production")):
+            return True
+    return False
+
+
+def _latest_season_air_date_score(tmdb_info, fallback_year=0):
+    seasons_m = (tmdb_info or {}).get("seasons_meta") if isinstance((tmdb_info or {}).get("seasons_meta"), dict) else {}
+    best_date = ""
+    for k_s, info in seasons_m.items():
+        if parse_int_safe(k_s, -1) <= 0 or not isinstance(info, dict):
+            continue
+        ad = str(info.get("air_date") or "").strip()[:10]
+        if ad and ad > best_date:
+            best_date = ad
+    if best_date:
+        digits = re.sub(r"\D", "", best_date)
+        return float(int(digits)) if digits else 0.0
+    yr = int((tmdb_info or {}).get("year") or fallback_year or 0)
+    return float(yr * 10000) if yr > 0 else 0.0
+
+
+def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None, from_progress=False, smart_resume=False):
     deduped = _dedupe_metas(metas)
     limited_metas = deduped[:limit] if (isinstance(limit, int) and limit > 0) else deduped
     tmdb_by_idx = enrich_metas_with_tmdb(limited_metas, default_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
@@ -721,7 +763,8 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         if is_series:
             apply_episode_counts_to_listitem(li, show_watched_eps, show_total_eps)
             add_trakt_context_menu(addon_url, li, extract_pelis_compatible_id(meta, item_id), "series", base_title)
-            if from_progress:
+            has_series_progress = (show_watched_eps > 0 and not watched_flag) or has_any_show_playback_progress(get_trakt_playback_map(cfg) if get_trakt_access_token(cfg, False) else {}, imdb_id, tmdb_id, item_id)
+            if from_progress or (smart_resume and has_series_progress):
                 nxt = _find_next_episode_to_watch(cfg, item_id, imdb_id, tmdb_id, orig_title, source, item_type)
                 if nxt:
                     sn, en, ep_id, disp_lbl, ep_dur = nxt
@@ -773,7 +816,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
             keys.append(f"title:{t_key}")
         return keys
 
-    active_rows = []
+    candidates = []
     for entry in data:
         if not isinstance(entry, dict):
             continue
@@ -799,20 +842,39 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         if is_completed_show and not has_own_pb:
             continue
 
-        sort_ts = str(entry.get("last_watched_at") or "").strip()
-        active_rows.append((sort_ts, sid, title, year, tmdb_num, imdb_val))
+        sort_ts_str = str(entry.get("last_watched_at") or "").strip()
+        sort_ts = _parse_iso_timestamp_safe(sort_ts_str)
+        candidates.append((sort_ts, sid, title, year, tmdb_num, imdb_val))
 
-    active_rows.sort(key=lambda r: r[0], reverse=True)
-    page_rows = active_rows[offset:offset + PAGE_SIZE]
     summaries = fetch_tmdb_summaries_parallel(
-        [(r[4], True, r[5]) for r in page_rows if r[4] or r[5]],
+        [(r[4], True, r[5]) for r in candidates if r[4] or r[5]],
         sanitize_plot_fn=sanitize_plot_text,
         is_aired_fn=is_aired_date,
         parse_int_fn=parse_int_safe,
     )
-    metas = []
-    for _, sid, title, year, tmdb_num, imdb_val in page_rows:
+
+    now_ts = time.time()
+    cutoff_14d = now_ts - (14 * 86400)
+    ordered_rows = []
+    for sort_ts, sid, title, year, tmdb_num, imdb_val in candidates:
         t_sum = summaries.get((tmdb_num or imdb_val, True), {}) if (tmdb_num or imdb_val) else {}
+        is_recent_14d = sort_ts >= cutoff_14d
+        is_returning = _is_returning_series_meta(None, t_sum)
+        if is_recent_14d:
+            group = 0
+            secondary = sort_ts
+        elif is_returning:
+            group = 1
+            secondary = _latest_season_air_date_score(t_sum, parse_int_safe(year, 0))
+        else:
+            group = 2
+            secondary = sort_ts
+        ordered_rows.append((group, -secondary, -sort_ts, sid, title, year, tmdb_num, imdb_val, t_sum))
+
+    ordered_rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    page_rows = ordered_rows[offset:offset + PAGE_SIZE]
+    metas = []
+    for _, _, _, sid, title, year, tmdb_num, imdb_val, t_sum in page_rows:
         ov = str(t_sum.get("overview") or t_sum.get("description") or "").strip()
         metas.append({
             "id": sid, "type": "series",
@@ -824,7 +886,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
             "runtime": t_sum.get("runtime") or "", "imdbRating": t_sum.get("rating") or "",
         })
     render_metas_directory(handle, addon_url, cfg, metas, "series", "pelis", limit=PAGE_SIZE, from_progress=True)
-    if (offset + PAGE_SIZE) < len(active_rows):
+    if (offset + PAGE_SIZE) < len(ordered_rows):
         _add_next_page_item(
             handle,
             build_plugin_url(addon_url, {"action": "trakt_progress", "offset": str(offset + PAGE_SIZE)}),
@@ -985,14 +1047,15 @@ def list_catalog_items(handle, addon_url, cfg, params):
         tmdb_tmp = enrich_metas_with_tmdb(metas, media_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
         metas = [item for _, item in sorted(enumerate(metas), key=lambda p: (int((tmdb_tmp.get(p[0]) or {}).get("year") or 0) or extract_year_value(p[1]), -p[0]), reverse=True)]
     render_source = "pelis" if is_extra else source
+    use_smart_resume = media_type in ("series", "tv", "anime")
     if supports_skip:
-        rendered_count = render_metas_directory(handle, addon_url, cfg, metas, media_type, render_source, limit=PAGE_SIZE)
+        rendered_count = render_metas_directory(handle, addon_url, cfg, metas, media_type, render_source, limit=PAGE_SIZE, smart_resume=use_smart_resume)
         if rendered_count >= PAGE_SIZE:
             next_skip = current_skip + rendered_count
             _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "catalog", "source": source, "manifest_url": extra_manifest_url, "type": media_type, "id": catalog_id, "genre": active_genre, "skip": str(next_skip), "sort_recent": "1" if sort_recent else ""}), next_skip)
     else:
         page_metas = metas[current_skip:current_skip + PAGE_SIZE]
-        rendered_count = render_metas_directory(handle, addon_url, cfg, page_metas, media_type, render_source, limit=PAGE_SIZE)
+        rendered_count = render_metas_directory(handle, addon_url, cfg, page_metas, media_type, render_source, limit=PAGE_SIZE, smart_resume=use_smart_resume)
         if (current_skip + PAGE_SIZE) < len(metas):
             next_skip = current_skip + PAGE_SIZE
             _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "catalog", "source": source, "manifest_url": extra_manifest_url, "type": media_type, "id": catalog_id, "genre": active_genre, "skip": str(next_skip), "sort_recent": "1" if sort_recent else ""}), next_skip)
@@ -1049,7 +1112,7 @@ def search_catalogs(handle, addon_url, cfg, params):
         close_handle(handle, succeeded=False)
         return
     page_metas = deduped[offset:offset + PAGE_SIZE]
-    render_metas_directory(handle, addon_url, cfg, page_metas, section, "reborn" if cfg.get("reborn_manifest_url") else "pelis", limit=PAGE_SIZE)
+    render_metas_directory(handle, addon_url, cfg, page_metas, section, "reborn" if cfg.get("reborn_manifest_url") else "pelis", limit=PAGE_SIZE, smart_resume=is_series)
     if (offset + PAGE_SIZE) < len(deduped):
         _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "search", "section": section, "q": query, "offset": str(offset + PAGE_SIZE)}), offset + PAGE_SIZE)
     xbmcplugin.setContent(handle, "tvshows" if is_series else "movies")
@@ -1510,16 +1573,6 @@ def play_media(handle, addon_url, cfg, params):
         dur_str=dur_param, poster=poster, background=background, clearlogo=clearlogo,
     )
     resume_start_sec = 0.0
-    if get_trakt_access_token(cfg, False):
-        res_info = get_trakt_resume_info(cfg, media_id, is_series=(media_type == "series"), season=season, episode=episode, duration_sec=known_duration_sec)
-        if isinstance(res_info, dict) and 0.5 <= float(res_info.get("progress") or 0.0) < 90.0:
-            res_sec_val = (float(res_info["progress"]) / 100.0) * float(known_duration_sec or (5400 if media_type == "movie" else 2700))
-            choice = xbmcgui.Dialog().select(title or "Reanudar reproducción", [f"Reanudar desde {format_seconds_hhmmss(res_sec_val)}", "Empezar desde el principio"])
-            if choice < 0:
-                abort_resolved_play_silently(handle, poster, background, clearlogo, return_cb=_return_cb)
-                return
-            if choice == 0:
-                resume_start_sec = float(res_sec_val)
     raw_streams = collect_raw_streams_for_target(cfg, media_type, media_id, direct_media_id, season, episode)
     log(f"play_media start handle={handle} type={media_type} id={media_id} direct={direct_media_id} streams={len(raw_streams or [])}")
     if not raw_streams:
