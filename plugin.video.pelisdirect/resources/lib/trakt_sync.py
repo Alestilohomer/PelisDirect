@@ -10,8 +10,8 @@ import xbmcgui
 from .storage import (
     ADDON_NAME, DATA_DIR, TRAKT_API_URL, TRAKT_AUTH_PATH, TRAKT_AUTO_CHECK_SECONDS,
     TRAKT_DB_PATH, TRAKT_FULL_SYNC_SECONDS, TRAKT_MAX_PAGES, TRAKT_PAGE_LIMIT,
-    TRAKT_PROGRESS_MIN_THRESHOLD, TRAKT_SEEK_JUMP_THRESHOLD, TRAKT_SYNC_LOCK_PATH,
-    TRAKT_WATCH_THRESHOLD, atomic_write_json, diag, get_http_session, log, notify,
+    TRAKT_PROGRESS_MIN_THRESHOLD, TRAKT_SYNC_LOCK_PATH, TRAKT_WATCH_THRESHOLD,
+    atomic_write_json, diag, get_http_session, log, notify,
     trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
@@ -712,7 +712,7 @@ def _build_scrobble_payload(info, ids, pct):
 
 def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", media_type="movie", title="", season="", episode="", background=True):
     act = str(action_name or "").strip().lower()
-    if act not in ("start", "pause", "stop"):
+    if act not in ("start", "stop"):
         return False
 
     def _run():
@@ -1004,7 +1004,7 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
         if _is_superseded():
             return
         player = xbmc.Player()
-        saw_playback, active_seconds, start_sent, paused_sent, seek_cooldown = False, 0, False, False, 0
+        saw_playback, active_seconds, start_sent = False, 0, False
         seeked_done = float(resume_start_sec or 0.0) <= 5.0
         last_progress, max_progress = None, 0.0
         clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(title or "")).strip() or title
@@ -1026,25 +1026,17 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                         if target_seek > 5.0:
                             xbmc.sleep(400)
                             player.seekTime(target_seek)
-                            seek_cooldown = 3
                         seeked_done = True
                     elif active_seconds >= 4:
                         seeked_done = True
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
-                    jumped = False if seek_cooldown > 0 else (abs((ratio - last_progress) - (1.0 / total_time)) >= TRAKT_SEEK_JUMP_THRESHOLD if last_progress is not None else False)
-                    if seek_cooldown > 0:
-                        seek_cooldown -= 1
                     last_progress, max_progress = ratio, max(max_progress, ratio)
                     pct_now = max(1.0, min(99.0, ratio * 100.0))
                     if not start_sent and active_seconds >= 3:
                         start_sent = True
                         send_trakt_scrobble_action("start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
-                    is_paused = bool(xbmc.getCondVisibility("Player.Paused"))
-                    if (is_paused and start_sent and not paused_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD) or ((not is_paused) and paused_sent) or (jumped and start_sent and ratio >= TRAKT_PROGRESS_MIN_THRESHOLD):
-                        paused_sent = is_paused
-                        send_trakt_scrobble_action("pause" if is_paused else "start", cfg, pct_now, media_id, media_type, clean_show_title, season, episode, True)
             except Exception:
                 pass
             xbmc.sleep(1000)
