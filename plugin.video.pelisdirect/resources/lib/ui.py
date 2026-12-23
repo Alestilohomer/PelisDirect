@@ -28,7 +28,7 @@ from .tmdb_meta import (
 )
 from .trakt_sync import (
     authorize_trakt_dialog, get_season_watched_count, get_show_watched_count,
-    get_trakt_access_token, get_trakt_resume_info,
+    get_trakt_access_token, get_trakt_playback_map, get_trakt_resume_info,
     has_any_show_playback_progress, invalidate_trakt_db_mem,
     is_item_watched_in_trakt, load_trakt_db_disk, monitor_playback_for_trakt,
     reset_trakt_progress_state, send_trakt_watched_state, sync_trakt_database,
@@ -470,7 +470,6 @@ def _add_next_page_item(handle, next_url, next_offset):
 
 
 def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source="pelis", meta_type="series"):
-    """Devuelve (season, episode, ep_id, ep_title, duration_sec) en playback o siguiente no visto."""
     pb_map = get_trakt_playback_map(cfg) if get_trakt_access_token(cfg, False) else {}
     clean_mid = clean_val(series_id)
     clean_imdb = clean_val(imdb_id)
@@ -827,9 +826,6 @@ def list_catalog_items(handle, addon_url, cfg, params):
 def _search_single_provider(source_key, manifest_url, section, query):
     if not manifest_url:
         return []
-    in_cd, _ = is_provider_in_cooldown(source_key)
-    if in_cd:
-        return []
     manifest, _ = fetch_manifest(manifest_url, source_key)
     cat_id = find_search_catalog_id(manifest, section) or (("reborn-series" if section == "series" else "reborn-movies") if source_key == "reborn" else "")
     if not cat_id:
@@ -935,10 +931,7 @@ def list_series_seasons(handle, addon_url, cfg, params):
         s_poster = str(s_info.get("poster") or poster).strip()
         s_watched_cnt = max(get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num), get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num))
         ratio_lbl = f"{s_watched_cnt}/{ep_total}" if ep_total > 0 else f"{s_watched_cnt}/?"
-        if toggle_state:
-            sub_lbl = ratio_lbl if s_watched_cnt > 0 or ep_total > 0 else air_date
-        else:
-            sub_lbl = air_date or ratio_lbl
+        sub_lbl = ratio_lbl if (toggle_state and (s_watched_cnt > 0 or ep_total > 0)) else (air_date or ratio_lbl)
         li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=sub_lbl)
         li.setProperty("SeasonAirDate", air_date)
         li.setProperty("SeasonWatchedRatio", ratio_lbl)
@@ -947,6 +940,11 @@ def list_series_seasons(handle, addon_url, cfg, params):
         info_tag.setTvShowTitle(series_title_es)
         info_tag.setSeason(s_num)
         info_tag.setRating(float(s_info.get("rating") or 0.0) or show_rating)
+        if air_date:
+            try:
+                info_tag.setPremiered(air_date)
+            except Exception:
+                pass
         if s_watched_cnt > 0 and ep_total > 0 and s_watched_cnt >= ep_total:
             info_tag.setPlaycount(1)
         info_tag.setMediaType("season")
