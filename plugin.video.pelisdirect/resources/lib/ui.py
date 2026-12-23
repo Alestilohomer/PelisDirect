@@ -79,7 +79,7 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
         "clearlogo": clearlogo or "",
     })
     try:
-        xbmc.executebuiltin(f"Container.Update({url},replace)")
+        xbmc.executebuiltin(f"ActivateWindow(Videos,{url},return)")
     except Exception:
         pass
 
@@ -927,7 +927,9 @@ def list_series_seasons(handle, addon_url, cfg, params):
     for s_num in seasons_found:
         s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
         air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()[:10]
-        ep_total = aired_season_eps.get(s_num) or parse_int_safe(s_info.get("episode_count"), 0)
+        tmdb_ep_cnt = parse_int_safe(s_info.get("episode_count"), 0)
+        aired_ep_cnt = parse_int_safe(aired_season_eps.get(s_num), 0)
+        ep_total = tmdb_ep_cnt if tmdb_ep_cnt > 0 else aired_ep_cnt
         s_poster = str(s_info.get("poster") or poster).strip()
         s_watched_cnt = max(get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num), get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num))
         ratio_lbl = f"{s_watched_cnt}/{ep_total}" if ep_total > 0 else f"{s_watched_cnt}/?"
