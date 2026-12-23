@@ -139,25 +139,21 @@ def _pick_best_clearlogo_path(logos):
     if not valid:
         return ""
 
-    # 1) Español de España (si hay marca ES)
     es_spain = [x for x in valid if x[1] in ("es", "es-es") and x[2] == "ES"]
     if es_spain:
         es_spain.sort(key=lambda x: (x[4], x[3]), reverse=True)
         return es_spain[0][0]
 
-    # 2) Resto de español (latino / neutro)
     es_other = [x for x in valid if x[1] in ("es", "es-es", "es-419", "es-mx")]
     if es_other:
         es_other.sort(key=lambda x: (x[4], x[3]), reverse=True)
         return es_other[0][0]
 
-    # 3) Inglés
     en_logos = [x for x in valid if x[1] in ("en", "en-us", "en-gb")]
     if en_logos:
         en_logos.sort(key=lambda x: (x[4], x[3]), reverse=True)
         return en_logos[0][0]
 
-    # 4) Cualquier otro logo disponible
     valid.sort(key=lambda x: (x[4], x[3]), reverse=True)
     return valid[0][0]
 
@@ -175,7 +171,10 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
     with _ARTWORK_CACHE_LOCK:
         cache = load_artwork_cache()
         entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
-        has_full = all(k in entry for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres"))
+        has_full = all(
+            k in entry
+            for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres", "status", "in_production")
+        )
         if entry and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and has_full:
             return {
                 "title_es": str(entry.get("title_es") or "").strip(),
@@ -188,6 +187,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
                 "runtime_sec": int(entry.get("runtime_sec") or 0),
                 "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
                 "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
+                "status": str(entry.get("status") or "").strip(),
+                "in_production": bool(entry.get("in_production", False)),
             }, resolved_from_imdb
 
     title_es = str(entry.get("title_es") or "").strip()
@@ -200,6 +201,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
     runtime_sec = int(entry.get("runtime_sec") or 0)
     genres_list = entry.get("genres") if isinstance(entry.get("genres"), list) else []
     seasons_meta = entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {}
+    status_str = str(entry.get("status") or "").strip()
+    in_production = bool(entry.get("in_production", False))
     dirty = resolved_from_imdb
 
     try:
@@ -211,6 +214,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
         if resp_d.ok:
             d_json = resp_d.json()
             title_es = str((d_json.get("name") if is_series else d_json.get("title")) or d_json.get("title") or d_json.get("name") or title_es).strip()
+            status_str = str(d_json.get("status") or status_str).strip()
+            in_production = bool(d_json.get("in_production", in_production))
             raw_ov = str(d_json.get("overview") or "").strip()
             if sanitize_plot_fn:
                 raw_ov = sanitize_plot_fn(raw_ov)
@@ -256,7 +261,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
     result = {
         "title_es": title_es, "overview": overview_es, "clearlogo": logo_url,
         "poster": poster_url, "background": bg_url, "rating": rating_val,
-        "year": year_val, "runtime_sec": runtime_sec, "genres": genres_list, "seasons_meta": seasons_meta,
+        "year": year_val, "runtime_sec": runtime_sec, "genres": genres_list,
+        "seasons_meta": seasons_meta, "status": status_str, "in_production": in_production,
     }
     if dirty:
         with _ARTWORK_CACHE_LOCK:
@@ -288,7 +294,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
                 continue
             if tmdb_id:
                 entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
-                if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres")):
+                if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres", "status", "in_production")):
                     enriched_by_idx[idx] = {
                         "title_es": str(entry.get("title_es") or "").strip(),
                         "overview": str(entry.get("overview") or "").strip(),
@@ -300,6 +306,8 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
                         "runtime_sec": int(entry.get("runtime_sec") or 0),
                         "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
                         "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
+                        "status": str(entry.get("status") or "").strip(),
+                        "in_production": bool(entry.get("in_production", False)),
                     }
                     cache_hits += 1
                     continue
@@ -351,6 +359,8 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10, sanitize_plot_fn=N
             "runtime": str(int(info.get("runtime_sec") or 0) // 60) if info.get("runtime_sec") else "",
             "rating": str(info.get("rating") or "") if info.get("rating") else "",
             "seasons_meta": info.get("seasons_meta") if isinstance(info.get("seasons_meta"), dict) else {},
+            "status": info.get("status") or "",
+            "in_production": bool(info.get("in_production", False)),
         }
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_specs))) as pool:
