@@ -25,9 +25,6 @@ SERIES_META_CACHE_TTL = 86400
 STREAM_FOUND_TTL = 86400 * 15
 STREAM_EMPTY_TTL = 1800
 PAGE_SIZE = 25
-PROVIDER_COOLDOWN_SHORT_SEC = 1200
-PROVIDER_COOLDOWN_LONG_SEC = 3600
-PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS = 3
 
 TRAKT_API_URL = "https://api.trakt.tv"
 TRAKT_WATCH_THRESHOLD = 0.90
@@ -70,8 +67,6 @@ REBORN_ROOT_IDS = {
 
 _HTTP_SESSION = None
 _HTTP_SESSION_LOCK = threading.Lock()
-_PROVIDER_HEALTH_MEM = None
-_PROVIDER_HEALTH_LOCK = threading.Lock()
 _LAST_WIDGET_REFRESH_TS = 0.0
 
 
@@ -147,7 +142,6 @@ def atomic_write_json(target_path, data):
 
 
 def sync_from_kodi_settings(cfg):
-    """Sincroniza valores no vacíos de settings.xml hacia config.json."""
     try:
         addon = xbmcaddon.Addon(ADDON_ID)
     except Exception:
@@ -161,14 +155,6 @@ def sync_from_kodi_settings(cfg):
         if val and val != str(updated.get(key) or "").strip():
             updated[key] = val
             changed = True
-
-    for key, default_bool in (("resolve_unrestricted", False), ("show_filter_in_catalogs", False), ("filter_empty_episodes", True)):
-        raw = str(addon.getSetting(key) or "").strip().lower()
-        if raw in ("true", "false"):
-            val_bool = raw == "true"
-            if val_bool != bool(updated.get(key, default_bool)):
-                updated[key] = val_bool
-                changed = True
 
     return updated, changed
 
@@ -214,93 +200,32 @@ def save_config(cfg):
 
 
 def load_provider_health(force_reload=False):
-    global _PROVIDER_HEALTH_MEM
-    with _PROVIDER_HEALTH_LOCK:
-        if not force_reload and isinstance(_PROVIDER_HEALTH_MEM, dict):
-            return _PROVIDER_HEALTH_MEM
-        if os.path.exists(PROVIDER_HEALTH_PATH):
-            try:
-                with open(PROVIDER_HEALTH_PATH, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    _PROVIDER_HEALTH_MEM = data
-                    return _PROVIDER_HEALTH_MEM
-            except Exception as exc:
-                log(f"Error leyendo provider_health.json: {exc}", xbmc.LOGWARNING)
-        _PROVIDER_HEALTH_MEM = {}
-        return _PROVIDER_HEALTH_MEM
+    return {}
 
 
 def save_provider_health(health_dict):
-    global _PROVIDER_HEALTH_MEM
-    with _PROVIDER_HEALTH_LOCK:
-        clean = health_dict if isinstance(health_dict, dict) else {}
-        _PROVIDER_HEALTH_MEM = clean
-        atomic_write_json(PROVIDER_HEALTH_PATH, clean)
+    pass
 
 
 def is_provider_in_cooldown(source_key, ignore_cooldown=False):
-    if ignore_cooldown:
-        return False, 0
-    key = str(source_key or "pelis").strip().lower()
-    health = load_provider_health(force_reload=True)
-    entry = health.get(key) if isinstance(health.get(key), dict) else {}
-    until_ts = float(entry.get("cooldown_until") or 0.0)
-    now = time.time()
-    return (True, int(until_ts - now)) if until_ts > now else (False, 0)
+    return False, 0
 
 
 def record_provider_success(source_key):
-    key = str(source_key or "pelis").strip().lower()
-    health = dict(load_provider_health(force_reload=True))
-    if key in health:
-        health.pop(key, None)
-        save_provider_health(health)
+    pass
 
 
 def record_provider_failure(source_key, reason=""):
-    key = str(source_key or "pelis").strip().lower()
-    health = dict(load_provider_health(force_reload=True))
-    entry = dict(health.get(key) if isinstance(health.get(key), dict) else {})
-    attempts = int(entry.get("failed_attempts") or 0) + 1
-    now = time.time()
-    cooldown_sec = PROVIDER_COOLDOWN_LONG_SEC if attempts >= PROVIDER_COOLDOWN_ESCALATE_ATTEMPTS else PROVIDER_COOLDOWN_SHORT_SEC
-    entry.update({
-        "failed_attempts": attempts,
-        "last_error": str(reason or "")[:200],
-        "last_fail_ts": now,
-        "cooldown_sec": cooldown_sec,
-        "cooldown_until": now + cooldown_sec,
-    })
-    health[key] = entry
-    save_provider_health(health)
-    return attempts, cooldown_sec
+    return 0, 0
 
 
 def http_get_with_provider_health(url, source_key, timeout=TIMEOUT, ignore_cooldown=False):
-    in_cd, rem_sec = is_provider_in_cooldown(source_key, ignore_cooldown=ignore_cooldown)
-    if in_cd:
-        diag(f"Cooldown activo en '{source_key}' ({rem_sec}s): {url}")
-        return None, True
-    try:
-        resp = get_http_session().get(url, timeout=timeout)
-        status = int(resp.status_code or 0)
-        if status in (403, 429) or status >= 500:
-            record_provider_failure(source_key, reason=f"HTTP {status}")
-            resp.raise_for_status()
-        if status == 404:
-            return resp, False
-        resp.raise_for_status()
-        record_provider_success(source_key)
+    resp = get_http_session().get(url, timeout=timeout)
+    status = int(resp.status_code or 0)
+    if status == 404:
         return resp, False
-    except requests.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else 0
-        if status not in (403, 404, 429) and status < 500:
-            record_provider_failure(source_key, reason=f"HTTP {status}")
-        raise
-    except Exception as exc:
-        record_provider_failure(source_key, reason=str(exc))
-        raise
+    resp.raise_for_status()
+    return resp, False
 
 
 def should_allow_root_refresh(cooldown_sec=60.0):
