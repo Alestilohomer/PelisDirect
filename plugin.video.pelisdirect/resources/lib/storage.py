@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import os
@@ -107,18 +108,26 @@ def close_handle(handle, succeeded=False, cache_to_disc=False):
             pass
 
 
+def _serialize_json_safe(data):
+    try:
+        return json.dumps(data, ensure_ascii=False)
+    except RuntimeError:
+        snap = copy.deepcopy(data)
+        return json.dumps(snap, ensure_ascii=False)
+
+
 def atomic_write_json(target_path, data):
     os.makedirs(DATA_DIR, exist_ok=True)
     lock_path = f"{target_path}.lock"
     tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    payload = dict(data) if isinstance(data, dict) else data
     lock_fd = None
     try:
+        encoded = _serialize_json_safe(data)
         lock_fd = open(lock_path, "a+", encoding="utf-8")
         if fcntl is not None:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+            f.write(encoded)
             f.flush()
             try:
                 os.fsync(f.fileno())
