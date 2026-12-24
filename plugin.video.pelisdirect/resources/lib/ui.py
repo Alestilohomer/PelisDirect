@@ -1,4 +1,6 @@
 import ast
+import hashlib
+import json
 import os
 import re
 import threading
@@ -17,11 +19,12 @@ from .providers import (
     resolve_stream_target, sanitize_plot_text,
 )
 from .storage import (
-    ADDON_NAME, ARTWORK_CACHE_TTL, KODI_LOG_PATH, PAGE_SIZE,
+    ADDON_NAME, ARTWORK_CACHE_TTL, DATA_DIR, KODI_LOG_PATH, PAGE_SIZE,
     REBORN_ROOT_IDS, REBORN_SEARCH_IDS, TIMEOUT, TRAKT_PAGE_LIMIT,
-    build_plugin_url, close_handle, diag, extra_catalog_source_key,
-    http_get_with_provider_health, log, normalize_extra_catalog_urls,
-    notify, save_config, trigger_kodi_widgets_refresh,
+    atomic_write_json, build_plugin_url, close_handle, diag,
+    extra_catalog_source_key, http_get_with_provider_health, log,
+    normalize_extra_catalog_urls, notify, save_config,
+    trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
     enrich_metas_with_tmdb, extract_imdb_id, extract_tmdb_id,
@@ -65,21 +68,56 @@ __all__ = [
 
 _LIST_CACHE = {}
 _LIST_CACHE_LOCK = threading.Lock()
+LIST_CACHE_PATH = os.path.join(DATA_DIR, "list_cache.json")
 LIST_CACHE_TTL = 300.0
 
 
+def _load_list_cache_disk():
+    if os.path.exists(LIST_CACHE_PATH):
+        try:
+            with open(LIST_CACHE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
 def _get_cached_list(key, ttl=LIST_CACHE_TTL):
+    digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()
     now = time.time()
     with _LIST_CACHE_LOCK:
-        entry = _LIST_CACHE.get(key)
+        entry = _LIST_CACHE.get(digest)
         if isinstance(entry, tuple) and (now - entry[0]) < ttl:
             return entry[1]
+        disk_store = _load_list_cache_disk()
+        d_entry = disk_store.get(digest)
+        if isinstance(d_entry, dict) and (now - float(d_entry.get("ts") or 0.0)) < ttl:
+            val = d_entry.get("val")
+            _LIST_CACHE[digest] = (float(d_entry["ts"]), val)
+            return val
     return None
 
 
 def _set_cached_list(key, value):
+    digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()
+    ts_now = time.time()
     with _LIST_CACHE_LOCK:
-        _LIST_CACHE[key] = (time.time(), value)
+        _LIST_CACHE[digest] = (ts_now, value)
+        disk_store = _load_list_cache_disk()
+        disk_store[digest] = {"ts": ts_now, "val": value}
+        atomic_write_json(LIST_CACHE_PATH, disk_store)
+
+
+def _clear_list_cache_all():
+    with _LIST_CACHE_LOCK:
+        _LIST_CACHE.clear()
+        try:
+            if os.path.exists(LIST_CACHE_PATH):
+                os.remove(LIST_CACHE_PATH)
+        except Exception:
+            pass
 
 
 def format_seconds_hhmmss(seconds_val):
@@ -238,6 +276,7 @@ def configure_dialog(prompt_if_missing=False):
 
     if save_config(cfg):
         clear_manifest_cache()
+        _clear_list_cache_all()
         notify(ADDON_NAME, "Configuración guardada en config.json", xbmcgui.NOTIFICATION_INFO)
         return cfg
     return None
@@ -461,8 +500,7 @@ def list_root_catalogs(handle, addon_url, cfg, force_refresh=False):
     for extra_url in normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or []):
         fetch_manifest(extra_url, extra_catalog_source_key(extra_url), force_refresh)
     if force_refresh:
-        with _LIST_CACHE_LOCK:
-            _LIST_CACHE.clear()
+        _clear_list_cache_all()
         if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
             notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en Ajustes", xbmcgui.NOTIFICATION_WARNING)
         elif not pelis_ok and not reborn_ok:
@@ -1009,6 +1047,7 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
     section = normalize_section_type(params.get("section"))
     user_slug, list_slug = str(params.get("user_slug") or "").strip(), str(params.get("list_slug") or "").strip()
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
+    force_refresh = str(params.get("refresh") or "").strip() == "1"
     if not user_slug or not list_slug:
         if str(params.get("popular") or "").strip() == "1":
             pop_data = trakt_request("GET", "/lists/popular", cfg, {"limit": "40"}, auth_required=False, notify_missing=False)
@@ -1037,9 +1076,16 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
         xbmcplugin.setContent(handle, "files")
         close_handle(handle, succeeded=True, cache_to_disc=False)
         return
-    items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=True)
-    if not isinstance(items_data, list):
-        items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=False, notify_missing=False)
+    list_key = ("trakt_list", user_slug, list_slug)
+    items_data = None if force_refresh else _get_cached_list(list_key)
+    if items_data is None:
+        items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=True)
+        if not isinstance(items_data, list):
+            items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=False, notify_missing=False)
+        if isinstance(items_data, list):
+            _set_cached_list(list_key, items_data)
+    else:
+        diag(f"trakt_list cache hit {user_slug}/{list_slug}")
     if not isinstance(items_data, list):
         close_handle(handle, succeeded=False)
         return
@@ -1066,7 +1112,7 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
         t_sum = summaries.get((tmdb_num or imdb_val, is_ser), {}) if (tmdb_num or imdb_val) else {}
         ov = str(t_sum.get("overview") or t_sum.get("description") or "").strip()
         metas.append({"id": mid, "type": "series" if is_ser else "movie", "name": str(t_sum.get("title_es") or "").strip() or title, "orig_title": title, "tmdb_id": tmdb_num, "imdb_id": imdb_val, "poster": t_sum.get("poster") or "", "background": t_sum.get("background") or "", "description": ov, "overview": ov, "releaseInfo": year or t_sum.get("year") or "", "runtime": t_sum.get("runtime") or "", "imdbRating": t_sum.get("rating") or ""})
-    render_metas_directory(handle, addon_url, cfg, metas, section, "pelis", limit=PAGE_SIZE)
+    render_metas_directory(handle, addon_url, cfg, metas, section, "pelis", limit=PAGE_SIZE, smart_resume=(section == "series"))
     if (offset + PAGE_SIZE) < len(raw_rows):
         _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "trakt_lists", "user_slug": user_slug, "list_slug": list_slug, "section": section, "offset": str(offset + PAGE_SIZE)}), offset + PAGE_SIZE)
     xbmcplugin.setContent(handle, "tvshows" if section == "series" else "movies")
