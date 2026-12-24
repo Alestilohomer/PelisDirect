@@ -233,8 +233,7 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
 
     sp = (db or {}).get("shows_progress") or {}
     sw = (db or {}).get("show_watched") or {}
-    known_present = any((k in sp) or (k in sw) for k in keys)
-    if known_present:
+    if any((k in sp) or (k in sw) for k in keys):
         return keys
 
     alias_lookup_key = f"tmdb:{clean_tmdb}" if clean_tmdb else (clean_imdb or (f"title:{t_key}" if t_key else ""))
@@ -249,13 +248,16 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
 
     bridge_keys = []
     if clean_tmdb and not clean_imdb:
-        ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+        ri, rt_title, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
         if ri and str(ri).startswith("tt"):
             imdb_found = str(ri).strip()
             bridge_keys.append(imdb_found)
             rt = resolve_tmdb_id_from_imdb(imdb_found, True)
             if rt and re.sub(r"\D", "", str(rt)):
                 bridge_keys.append(f"tmdb:{re.sub(r'\D', '', str(rt))}")
+        norm_rt = _normalize_title_key(rt_title)
+        if norm_rt:
+            bridge_keys.append(f"title:{norm_rt}")
     elif clean_imdb and not clean_tmdb:
         rt = resolve_tmdb_id_from_imdb(clean_imdb, True)
         if rt and re.sub(r"\D", "", str(rt)):
@@ -271,8 +273,18 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
 
 
 def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
-    db = _TRAKT_DB_MEM if isinstance(_TRAKT_DB_MEM, dict) else {}
-    return _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
+    clean_imdb, clean_tmdb, clean_trakt = _extract_alias_ids(media_id, imdb_id, tmdb_id)
+    t_key = _normalize_title_key(title)
+    keys = []
+    for k in (
+        clean_imdb,
+        f"tmdb:{clean_tmdb}" if clean_tmdb else "",
+        f"trakt:{clean_trakt}" if clean_trakt else "",
+        f"title:{t_key}" if t_key else "",
+    ):
+        if k and k not in keys:
+            keys.append(k)
+    return keys
 
 
 def load_trakt_db_disk(force_reload=False):
@@ -708,13 +720,28 @@ def get_trakt_playback_map(cfg):
 def has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id=""):
     clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     prefixes = ([f"{clean_imdb}:"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:"] if clean_tmdb else [])
-    return bool(prefixes) and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items())
+    if prefixes and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items()):
+        return True
+    if clean_tmdb and not clean_imdb:
+        ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+        if ri and str(ri).startswith("tt"):
+            p_imdb = f"{str(ri).strip()}:"
+            return any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and str(k).startswith(p_imdb) for k, rec in (pb_map or {}).items())
+    return False
 
 
 def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, duration_sec=0):
     pb_map = get_trakt_playback_map(cfg)
     clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
-    keys = (([f"{clean_imdb}:{int(season)}:{int(episode)}"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:{int(season)}:{int(episode)}"] if clean_tmdb else [])) if (is_series and int(season or 0) > 0 and int(episode or 0) > 0) else (([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else []))
+    if is_series and int(season or 0) > 0 and int(episode or 0) > 0:
+        sn, en = int(season), int(episode)
+        keys = ([f"{clean_imdb}:{sn}:{en}"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:{sn}:{en}"] if clean_tmdb else [])
+        if clean_tmdb and not clean_imdb:
+            ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+            if ri and str(ri).startswith("tt"):
+                keys.append(f"{str(ri).strip()}:{sn}:{en}")
+    else:
+        keys = ([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else [])
     stale_keys, matched = [], None
     for k in keys:
         rec = pb_map.get(k)
