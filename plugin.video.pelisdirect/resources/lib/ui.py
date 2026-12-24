@@ -308,7 +308,7 @@ def get_catalog_extra_info(cat_def):
 
 
 def find_search_catalog_id(manifest, section):
-    for cat in (manifest.get("catalogs") if isinstance(manifest.get("catalogs"), list) else []):
+    for cat in (manifest.get("catalogs") or []):
         if isinstance(cat, dict) and normalize_section_type(cat.get("type")) == section:
             if any(isinstance(ex, dict) and str(ex.get("name") or "").strip() == "search" for ex in (cat.get("extra") or [])):
                 cid = str(cat.get("id") or "").strip()
@@ -851,14 +851,12 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                 pool.submit(_find_next_episode_to_watch, cfg, sid, iid, tid, orig_t, source, m_type, pb_map, trakt_db): r_idx
                 for r_idx, sid, iid, tid, orig_t, m_type in next_ep_tasks
             }
-            try:
-                for fut in as_completed(futs, timeout=25.0):
-                    try:
-                        rows_data[futs[fut]]["next_ep"] = fut.result(timeout=2.0)
-                    except Exception:
-                        rows_data[futs[fut]]["next_ep"] = None
-            except Exception:
-                pass
+            for fut in as_completed(futs):
+                r_idx = futs[fut]
+                try:
+                    rows_data[r_idx]["next_ep"] = fut.result(timeout=4.0)
+                except Exception:
+                    rows_data[r_idx]["next_ep"] = None
 
     count = 0
     for row in rows_data:
