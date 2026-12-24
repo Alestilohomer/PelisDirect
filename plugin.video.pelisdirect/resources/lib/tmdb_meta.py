@@ -66,7 +66,7 @@ def extract_imdb_id(meta_obj):
     return m_imp.group(1) if m_imp else ""
 
 
-def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
+def resolve_tmdb_id_from_imdb(imdb_id, is_series=False, pending_updates=None):
     clean_imdb = str(imdb_id or "").strip()
     if not clean_imdb.startswith("tt"):
         return ""
@@ -74,7 +74,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
     cache_key = f"imdb2tmdb:{clean_imdb}"
     with _ARTWORK_CACHE_LOCK:
         cache = load_artwork_cache()
-        cached = cache.get(cache_key)
+        cached = (pending_updates or {}).get(cache_key) or cache.get(cache_key)
         if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
             return str(cached.get("tmdb_id") or "").strip()
     found_id = ""
@@ -93,10 +93,14 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False):
                 found_id = str(bucket[0]["id"]).strip()
     except Exception:
         pass
-    with _ARTWORK_CACHE_LOCK:
-        cache = dict(load_artwork_cache())
-        cache[cache_key] = {"ts": now, "tmdb_id": found_id}
-        save_artwork_cache(cache)
+    record = {"ts": now, "tmdb_id": found_id}
+    if isinstance(pending_updates, dict):
+        pending_updates[cache_key] = record
+    else:
+        with _ARTWORK_CACHE_LOCK:
+            cache = dict(load_artwork_cache())
+            cache[cache_key] = record
+            save_artwork_cache(cache)
     return found_id
 
 
@@ -172,10 +176,10 @@ def _entry_is_v2_fresh(entry, now_ts):
     )
 
 
-def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
+def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None, pending_updates=None, pending_lock=None):
     clean_id, resolved_from_imdb = re.sub(r"\D", "", str(tmdb_id or "")), False
     if not clean_id and imdb_id:
-        clean_id = resolve_tmdb_id_from_imdb(imdb_id, is_series)
+        clean_id = resolve_tmdb_id_from_imdb(imdb_id, is_series, pending_updates=pending_updates)
         resolved_from_imdb = bool(clean_id)
     if not clean_id:
         return {}, resolved_from_imdb
@@ -275,15 +279,31 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
         "seasons_meta": seasons_meta, "status": status_str, "in_production": in_production,
     }
     if dirty:
-        with _ARTWORK_CACHE_LOCK:
-            cache = dict(load_artwork_cache())
-            updated = dict(cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {})
-            updated["ts"] = now
-            updated["schema_ver"] = ARTWORK_SCHEMA_VER
-            updated.update(result)
-            cache[cache_key] = updated
-            save_artwork_cache(cache)
+        updated = dict(entry)
+        updated["ts"] = now
+        updated["schema_ver"] = ARTWORK_SCHEMA_VER
+        updated.update(result)
+        if isinstance(pending_updates, dict):
+            if pending_lock is not None:
+                with pending_lock:
+                    pending_updates[cache_key] = updated
+            else:
+                pending_updates[cache_key] = updated
+        else:
+            with _ARTWORK_CACHE_LOCK:
+                cache = dict(load_artwork_cache())
+                cache[cache_key] = updated
+                save_artwork_cache(cache)
     return result, dirty
+
+
+def _flush_pending_artwork_updates(pending_updates):
+    if not pending_updates:
+        return
+    with _ARTWORK_CACHE_LOCK:
+        cache = dict(load_artwork_cache())
+        cache.update(pending_updates)
+        save_artwork_cache(cache)
 
 
 def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
@@ -325,9 +345,10 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
             to_fetch.append((idx, tmdb_id, is_series, imdb_id))
 
     if to_fetch:
+        pending_updates, pending_lock = {}, threading.Lock()
         with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as pool:
             futs = {
-                pool.submit(fetch_tmdb_full_meta, tid, ser, iid, sanitize_plot_fn, is_aired_fn, parse_int_fn): idx
+                pool.submit(fetch_tmdb_full_meta, tid, ser, iid, sanitize_plot_fn, is_aired_fn, parse_int_fn, pending_updates, pending_lock): idx
                 for idx, tid, ser, iid in to_fetch
             }
             for fut in as_completed(futs):
@@ -337,6 +358,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
                         enriched_by_idx[futs[fut]] = info
                 except Exception:
                     pass
+        _flush_pending_artwork_updates(pending_updates)
     diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)}")
     return enriched_by_idx
 
@@ -355,9 +377,11 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10, sanitize_plot_fn=N
     if not unique_specs:
         return out
 
+    pending_updates, pending_lock = {}, threading.Lock()
+
     def _one(k):
         lookup_k, is_s, t_id, i_id = k
-        info, _ = fetch_tmdb_full_meta(t_id, is_s, i_id, sanitize_plot_fn, is_aired_fn, parse_int_fn)
+        info, _ = fetch_tmdb_full_meta(t_id, is_s, i_id, sanitize_plot_fn, is_aired_fn, parse_int_fn, pending_updates, pending_lock)
         if not info:
             return (lookup_k, is_s), {}
         return (lookup_k, is_s), {
@@ -382,4 +406,5 @@ def fetch_tmdb_summaries_parallel(items_spec, max_workers=10, sanitize_plot_fn=N
                     out[out_k] = summ
             except Exception:
                 pass
+    _flush_pending_artwork_updates(pending_updates)
     return out
