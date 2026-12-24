@@ -117,8 +117,8 @@ def main():
     elif action == "trakt_lists":
         list_trakt_user_lists(HANDLE, ADDON_URL, cfg, params)
     elif action == "trakt_auth":
-        if authorize_trakt_dialog(cfg):
-            run_trakt_sync_dialog(cfg, "Sincronizando Trakt tras vincular...")
+        # authorize_trakt_dialog ya sincroniza la DB local al completar la vinculación.
+        authorize_trakt_dialog(cfg)
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_sync":
         run_trakt_sync_dialog(cfg, "Sincronizando Trakt...")
@@ -127,12 +127,12 @@ def main():
         watched_val = str(params.get("watched") or "1").strip() in ("1", "true", "yes")
         send_trakt_watched_state(
             cfg,
+            mark_watched=watched_val,
             media_id=params.get("media_id") or "",
             media_type=params.get("media_type") or "movie",
             title=params.get("title") or "",
             season=params.get("season") or "",
             episode=params.get("episode") or "",
-            watched=watched_val,
         )
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_reset_progress":
