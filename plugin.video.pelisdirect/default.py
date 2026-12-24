@@ -17,6 +17,11 @@ from resources.lib.ui import (
     sync_trakt_database, trigger_kodi_widgets_refresh,
 )
 
+try:
+    from resources.lib.id_graph import invalidate_graph_mem as _invalidate_graph_mem
+except Exception:
+    _invalidate_graph_mem = None
+
 ADDON_URL = sys.argv[0] if len(sys.argv) > 0 else f"plugin://{ADDON_ID}/"
 try:
     HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 else -1
@@ -33,8 +38,17 @@ def parse_query_params(raw_query):
     return {k: (v[0] if isinstance(v, list) and v else "") for k, v in parsed.items()}
 
 
-def run_trakt_sync_dialog(cfg, header_title="Sincronizando Trakt"):
+def _invalidate_all_local_mem():
     invalidate_trakt_db_mem()
+    if callable(_invalidate_graph_mem):
+        try:
+            _invalidate_graph_mem()
+        except Exception:
+            pass
+
+
+def run_trakt_sync_dialog(cfg, header_title="Sincronizando Trakt"):
+    _invalidate_all_local_mem()
     dlg = xbmcgui.DialogProgressBG()
     try:
         dlg.create(ADDON_NAME, header_title)
@@ -46,7 +60,7 @@ def run_trakt_sync_dialog(cfg, header_title="Sincronizando Trakt"):
 
     def _worker():
         try:
-            sync_trakt_database(cfg)
+            sync_trakt_database(cfg, show_progress=False, notify_result=False)
         except Exception as exc:
             errors.append(exc)
         finally:
@@ -117,7 +131,6 @@ def main():
     elif action == "trakt_lists":
         list_trakt_user_lists(HANDLE, ADDON_URL, cfg, params)
     elif action == "trakt_auth":
-        # authorize_trakt_dialog ya sincroniza la DB local al completar la vinculación.
         authorize_trakt_dialog(cfg)
         close_handle(HANDLE, succeeded=False)
     elif action == "trakt_sync":
@@ -147,9 +160,12 @@ def main():
         close_handle(HANDLE, succeeded=False)
     elif action == "refresh_catalogs":
         clear_manifest_cache()
+        _invalidate_all_local_mem()
         list_root_catalogs(HANDLE, ADDON_URL, cfg, force_refresh=True)
     else:
         force_refresh = str(params.get("refresh") or "").strip() == "1"
+        if force_refresh:
+            _invalidate_all_local_mem()
         list_root_catalogs(HANDLE, ADDON_URL, cfg, force_refresh=force_refresh)
 
 
