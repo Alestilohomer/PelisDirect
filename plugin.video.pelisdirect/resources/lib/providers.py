@@ -99,7 +99,8 @@ def load_cache_store():
 
 
 def save_cache_store(store):
-    atomic_write_json(MANIFEST_CACHE_PATH, store if isinstance(store, dict) else {})
+    snapshot = dict(store) if isinstance(store, dict) else {}
+    atomic_write_json(MANIFEST_CACHE_PATH, snapshot)
 
 
 def fetch_manifest(manifest_url, cache_key="pelis", force_refresh=False):
@@ -158,50 +159,52 @@ def load_series_meta_cache():
     global _SERIES_META_CACHE_MEM
     with _SERIES_META_CACHE_LOCK:
         if isinstance(_SERIES_META_CACHE_MEM, dict):
-            return _SERIES_META_CACHE_MEM
+            return dict(_SERIES_META_CACHE_MEM)
         if os.path.exists(SERIES_META_CACHE_PATH):
             try:
                 with open(SERIES_META_CACHE_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
-                    _SERIES_META_CACHE_MEM = data
-                    return _SERIES_META_CACHE_MEM
+                    _SERIES_META_CACHE_MEM = dict(data)
+                    return dict(_SERIES_META_CACHE_MEM)
             except Exception:
                 pass
         _SERIES_META_CACHE_MEM = {}
-        return _SERIES_META_CACHE_MEM
+        return {}
 
 
 def save_series_meta_cache(cache_dict):
     global _SERIES_META_CACHE_MEM
     with _SERIES_META_CACHE_LOCK:
-        _SERIES_META_CACHE_MEM = cache_dict if isinstance(cache_dict, dict) else {}
-        atomic_write_json(SERIES_META_CACHE_PATH, _SERIES_META_CACHE_MEM)
+        snapshot = dict(cache_dict) if isinstance(cache_dict, dict) else {}
+        _SERIES_META_CACHE_MEM = dict(snapshot)
+        atomic_write_json(SERIES_META_CACHE_PATH, snapshot)
 
 
 def load_streams_cache():
     global _STREAMS_CACHE_MEM
     with _STREAMS_CACHE_LOCK:
         if isinstance(_STREAMS_CACHE_MEM, dict):
-            return _STREAMS_CACHE_MEM
+            return dict(_STREAMS_CACHE_MEM)
         if os.path.exists(STREAMS_CACHE_PATH):
             try:
                 with open(STREAMS_CACHE_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
-                    _STREAMS_CACHE_MEM = data
-                    return _STREAMS_CACHE_MEM
+                    _STREAMS_CACHE_MEM = dict(data)
+                    return dict(_STREAMS_CACHE_MEM)
             except Exception:
                 pass
         _STREAMS_CACHE_MEM = {}
-        return _STREAMS_CACHE_MEM
+        return {}
 
 
 def save_streams_cache(cache_dict):
     global _STREAMS_CACHE_MEM
     with _STREAMS_CACHE_LOCK:
-        _STREAMS_CACHE_MEM = cache_dict if isinstance(cache_dict, dict) else {}
-        atomic_write_json(STREAMS_CACHE_PATH, _STREAMS_CACHE_MEM)
+        snapshot = dict(cache_dict) if isinstance(cache_dict, dict) else {}
+        _STREAMS_CACHE_MEM = dict(snapshot)
+        atomic_write_json(STREAMS_CACHE_PATH, snapshot)
 
 
 def extract_pelis_compatible_id(meta_obj, fallback_id=""):
@@ -352,8 +355,10 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
             final_meta = dict(base_meta)
             final_meta["videos"] = _merge_provider_and_tmdb_videos(base_meta.get("videos") or [], tmdb_vids)
     if final_meta:
-        meta_cache[cache_key] = {"ts": now_ts, "meta": final_meta}
-        save_series_meta_cache(meta_cache)
+        with _SERIES_META_CACHE_LOCK:
+            fresh_cache = dict(_SERIES_META_CACHE_MEM) if isinstance(_SERIES_META_CACHE_MEM, dict) else load_series_meta_cache()
+            fresh_cache[cache_key] = {"ts": now_ts, "meta": final_meta}
+            save_series_meta_cache(fresh_cache)
     diag(f"fetch_series_meta RED ({cache_key}) en {int((time.time()-t0)*1000)} ms")
     return final_meta
 
