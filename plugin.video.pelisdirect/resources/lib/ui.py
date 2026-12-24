@@ -204,7 +204,12 @@ def configure_dialog(prompt_if_missing=False):
         return None
     new_reborn_url = dialog.input("URL del manifest.json de Reborn (opcional)", defaultt=cfg["reborn_manifest_url"], type=xbmcgui.INPUT_ALPHANUM)
     cfg["manifest_url"] = str(new_pelis_url or cfg["manifest_url"]).strip()
-    cfg["reborn_manifest_url"] = str(new_reborn_url if new_reborn_url is False else cfg["reborn_manifest_url"]).strip()
+    if new_reborn_url is not False:
+        reborn_clean = str(new_reborn_url or "").strip()
+        if reborn_clean == cfg["manifest_url"]:
+            notify(ADDON_NAME, "La URL de Reborn no puede ser igual a PeLiS", xbmcgui.NOTIFICATION_WARNING)
+        else:
+            cfg["reborn_manifest_url"] = reborn_clean
 
     existing_extras = normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or [])
     if dialog.yesno("Catálogos extra", "¿Deseas añadir o revisar URLs extra de catálogos?"):
@@ -238,7 +243,7 @@ def configure_dialog(prompt_if_missing=False):
 
     if save_config(cfg):
         clear_manifest_cache()
-        notify(ADDON_NAME, "Configuración guardada en config.json", xbmcgui.NOTIFICATION_INFO)
+        notify(ADDON_NAME, "Configuración guardada en config.json y Kodi", xbmcgui.NOTIFICATION_INFO)
         return cfg
     return None
 
