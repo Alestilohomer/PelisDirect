@@ -1,6 +1,4 @@
 import ast
-import hashlib
-import json
 import os
 import re
 import threading
@@ -19,9 +17,9 @@ from .providers import (
     resolve_stream_target, sanitize_plot_text,
 )
 from .storage import (
-    ADDON_NAME, ARTWORK_CACHE_TTL, DATA_DIR, KODI_LOG_PATH, PAGE_SIZE,
+    ADDON_NAME, ARTWORK_CACHE_TTL, KODI_LOG_PATH, PAGE_SIZE,
     REBORN_ROOT_IDS, REBORN_SEARCH_IDS, TIMEOUT, TRAKT_PAGE_LIMIT,
-    atomic_write_json, build_plugin_url, close_handle, diag,
+    build_plugin_url, close_handle, diag,
     extra_catalog_source_key, http_get_with_provider_health, log,
     normalize_extra_catalog_urls, notify, save_config,
     trigger_kodi_widgets_refresh,
@@ -65,59 +63,6 @@ __all__ = [
     "sync_trakt_database",
     "trigger_kodi_widgets_refresh",
 ]
-
-_LIST_CACHE = {}
-_LIST_CACHE_LOCK = threading.Lock()
-LIST_CACHE_PATH = os.path.join(DATA_DIR, "list_cache.json")
-LIST_CACHE_TTL = 300.0
-
-
-def _load_list_cache_disk():
-    if os.path.exists(LIST_CACHE_PATH):
-        try:
-            with open(LIST_CACHE_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return {}
-
-
-def _get_cached_list(key, ttl=LIST_CACHE_TTL):
-    digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()
-    now = time.time()
-    with _LIST_CACHE_LOCK:
-        entry = _LIST_CACHE.get(digest)
-        if isinstance(entry, tuple) and (now - entry[0]) < ttl:
-            return entry[1]
-        disk_store = _load_list_cache_disk()
-        d_entry = disk_store.get(digest)
-        if isinstance(d_entry, dict) and (now - float(d_entry.get("ts") or 0.0)) < ttl:
-            val = d_entry.get("val")
-            _LIST_CACHE[digest] = (float(d_entry["ts"]), val)
-            return val
-    return None
-
-
-def _set_cached_list(key, value):
-    digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()
-    ts_now = time.time()
-    with _LIST_CACHE_LOCK:
-        _LIST_CACHE[digest] = (ts_now, value)
-        disk_store = _load_list_cache_disk()
-        disk_store[digest] = {"ts": ts_now, "val": value}
-        atomic_write_json(LIST_CACHE_PATH, disk_store)
-
-
-def _clear_list_cache_all():
-    with _LIST_CACHE_LOCK:
-        _LIST_CACHE.clear()
-        try:
-            if os.path.exists(LIST_CACHE_PATH):
-                os.remove(LIST_CACHE_PATH)
-        except Exception:
-            pass
 
 
 def format_seconds_hhmmss(seconds_val):
@@ -276,7 +221,6 @@ def configure_dialog(prompt_if_missing=False):
 
     if save_config(cfg):
         clear_manifest_cache()
-        _clear_list_cache_all()
         notify(ADDON_NAME, "Configuración guardada en config.json", xbmcgui.NOTIFICATION_INFO)
         return cfg
     return None
@@ -500,7 +444,6 @@ def list_root_catalogs(handle, addon_url, cfg, force_refresh=False):
     for extra_url in normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or []):
         fetch_manifest(extra_url, extra_catalog_source_key(extra_url), force_refresh)
     if force_refresh:
-        _clear_list_cache_all()
         if not cfg.get("manifest_url") and not cfg.get("reborn_manifest_url"):
             notify(ADDON_NAME, "Falta URL de PeLiS o Reborn en Ajustes", xbmcgui.NOTIFICATION_WARNING)
         elif not pelis_ok and not reborn_ok:
@@ -1055,7 +998,6 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
     section = normalize_section_type(params.get("section"))
     user_slug, list_slug = str(params.get("user_slug") or "").strip(), str(params.get("list_slug") or "").strip()
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
-    force_refresh = str(params.get("refresh") or "").strip() == "1"
     if not user_slug or not list_slug:
         if str(params.get("popular") or "").strip() == "1":
             pop_data = trakt_request("GET", "/lists/popular", cfg, {"limit": "40"}, auth_required=False, notify_missing=False)
@@ -1084,16 +1026,9 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
         xbmcplugin.setContent(handle, "files")
         close_handle(handle, succeeded=True, cache_to_disc=False)
         return
-    list_key = ("trakt_list", user_slug, list_slug)
-    items_data = None if force_refresh else _get_cached_list(list_key)
-    if items_data is None:
-        items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=True)
-        if not isinstance(items_data, list):
-            items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=False, notify_missing=False)
-        if isinstance(items_data, list):
-            _set_cached_list(list_key, items_data)
-    else:
-        diag(f"trakt_list cache hit {user_slug}/{list_slug}")
+    items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=True)
+    if not isinstance(items_data, list):
+        items_data = trakt_request("GET", f"/users/{user_slug}/lists/{list_slug}/items", cfg, auth_required=False, notify_missing=False)
     if not isinstance(items_data, list):
         close_handle(handle, succeeded=False)
         return
@@ -1132,7 +1067,6 @@ def list_catalog_items(handle, addon_url, cfg, params):
         return
     source, media_type, catalog_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("type") or "movie").strip(), str(params.get("id") or "").strip()
     genre_val, skip_str, sort_recent = str(params.get("genre") or "").strip(), str(params.get("skip") or "").strip(), str(params.get("sort_recent") or "").strip() == "1"
-    force_refresh = str(params.get("refresh") or "").strip() == "1"
     if not catalog_id:
         close_handle(handle, succeeded=False)
         return
@@ -1150,26 +1084,19 @@ def list_catalog_items(handle, addon_url, cfg, params):
     current_skip = int(skip_str) if skip_str.isdigit() else 0
     extra_args = {k: v for k, v in (("genre", active_genre), ("skip", current_skip if (supports_skip and current_skip > 0) else None)) if v is not None}
     cat_url = build_catalog_url(source_manifest_url, media_type, catalog_id, extra_args)
-    cache_key = ("cat", cat_url)
-    payload = None if force_refresh else _get_cached_list(cache_key)
-    if payload is None:
-        log(f"catalog fetch start: {cat_url}")
-        try:
-            resp, skipped_cd = http_get_with_provider_health(cat_url, source, TIMEOUT)
-            log(f"catalog fetch end: skipped={skipped_cd} status={getattr(resp, 'status_code', None)}")
-            if skipped_cd or resp is None:
-                close_handle(handle, succeeded=False)
-                return
-            payload = resp.json()
-            if isinstance(payload, dict):
-                _set_cached_list(cache_key, payload)
-        except Exception as exc:
-            log(f"Error consultando catálogo '{cat_url}': {exc}", xbmc.LOGERROR)
-            notify(ADDON_NAME, "Error al cargar el catálogo", xbmcgui.NOTIFICATION_ERROR)
+    log(f"catalog fetch start: {cat_url}")
+    try:
+        resp, skipped_cd = http_get_with_provider_health(cat_url, source, TIMEOUT)
+        log(f"catalog fetch end: skipped={skipped_cd} status={getattr(resp, 'status_code', None)}")
+        if skipped_cd or resp is None:
             close_handle(handle, succeeded=False)
             return
-    else:
-        diag(f"catalog cache hit [{source}] {catalog_id}")
+        payload = resp.json()
+    except Exception as exc:
+        log(f"Error consultando catálogo '{cat_url}': {exc}", xbmc.LOGERROR)
+        notify(ADDON_NAME, "Error al cargar el catálogo", xbmcgui.NOTIFICATION_ERROR)
+        close_handle(handle, succeeded=False)
+        return
     if cfg.get("show_filter_in_catalogs") and len(genre_options) > 1:
         xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "catalog", "source": source, "manifest_url": extra_manifest_url, "type": media_type, "id": catalog_id, "pick_genre": "1"}), xbmcgui.ListItem(label=f"Filtrar por género / categoría ({active_genre or 'Todos'})..."), isFolder=True)
     metas = _dedupe_metas((payload or {}).get("metas") or [])
