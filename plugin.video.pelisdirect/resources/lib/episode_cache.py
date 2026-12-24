@@ -1,18 +1,30 @@
+import json
 import os
 import threading
 import time
-from .storage import DATA_DIR, atomic_write_json, load_json_safe
+from .storage import DATA_DIR, STREAM_EMPTY_TTL, STREAM_FOUND_TTL, atomic_write_json
 
 EPISODE_CACHE_PATH = os.path.join(DATA_DIR, "episode_streams_cache.json")
 
-TTL_HAS_STREAMS_SEC = 86400 * 3      # 3 días si ya tenía enlaces
-TTL_NO_STREAMS_RECENT_SEC = 900      # 15 min si no tenía enlaces (episodio reciente / nuevo)
-TTL_NO_STREAMS_OLD_SEC = 7200        # 2 horas si no tenía enlaces (temporadas antiguas)
-PROVIDER_COOLDOWN_SEC = 900          # 15 min si un proveedor devuelve rate limit / error
+TTL_HAS_STREAMS_SEC = STREAM_FOUND_TTL
+TTL_NO_STREAMS_RECENT_SEC = min(STREAM_EMPTY_TTL, 900)
+TTL_NO_STREAMS_OLD_SEC = max(STREAM_EMPTY_TTL, 7200)
+PROVIDER_COOLDOWN_SEC = 900
 
 _LOCK = threading.Lock()
 _MEM = None
 _PROVIDER_COOLDOWN = {}
+
+
+def _load_json_safe(path, default):
+    if not path or not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except Exception:
+        return default
 
 
 def load_episode_cache(force_reload=False):
@@ -20,7 +32,7 @@ def load_episode_cache(force_reload=False):
     with _LOCK:
         if not force_reload and isinstance(_MEM, dict):
             return _MEM
-        data = load_json_safe(EPISODE_CACHE_PATH, {}) if os.path.exists(EPISODE_CACHE_PATH) else {}
+        data = _load_json_safe(EPISODE_CACHE_PATH, {})
         _MEM = data if isinstance(data, dict) else {}
         return _MEM
 
