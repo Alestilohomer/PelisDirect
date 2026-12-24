@@ -9,6 +9,7 @@ from .storage import (
     atomic_write_json, diag, get_http_session, log,
 )
 
+ARTWORK_SCHEMA_VER = 2
 _ARTWORK_CACHE_MEM = None
 _ARTWORK_CACHE_LOCK = threading.RLock()
 
@@ -158,6 +159,19 @@ def _pick_best_clearlogo_path(logos):
     return valid[0][0]
 
 
+def _entry_is_v2_fresh(entry, now_ts):
+    if not isinstance(entry, dict):
+        return False
+    if int(entry.get("schema_ver") or 0) < ARTWORK_SCHEMA_VER:
+        return False
+    if (now_ts - float(entry.get("ts") or 0)) >= ARTWORK_CACHE_TTL:
+        return False
+    return all(
+        k in entry
+        for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres", "status", "in_production")
+    )
+
+
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
     clean_id, resolved_from_imdb = re.sub(r"\D", "", str(tmdb_id or "")), False
     if not clean_id and imdb_id:
@@ -171,11 +185,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
     with _ARTWORK_CACHE_LOCK:
         cache = load_artwork_cache()
         entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
-        has_full = all(
-            k in entry
-            for k in ("title_es", "overview", "clearlogo", "poster", "background", "rating", "year", "runtime_sec", "genres", "status", "in_production")
-        )
-        if entry and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and has_full:
+        if _entry_is_v2_fresh(entry, now):
             return {
                 "title_es": str(entry.get("title_es") or "").strip(),
                 "overview": str(entry.get("overview") or "").strip(),
@@ -269,6 +279,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
             cache = dict(load_artwork_cache())
             updated = dict(cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {})
             updated["ts"] = now
+            updated["schema_ver"] = ARTWORK_SCHEMA_VER
             updated.update(result)
             cache[cache_key] = updated
             save_artwork_cache(cache)
@@ -294,7 +305,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
                 continue
             if tmdb_id:
                 entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
-                if isinstance(entry, dict) and (now - float(entry.get("ts") or 0)) < ARTWORK_CACHE_TTL and all(k in entry for k in ("title_es", "overview", "rating", "runtime_sec", "poster", "genres", "status", "in_production")):
+                if _entry_is_v2_fresh(entry, now):
                     enriched_by_idx[idx] = {
                         "title_es": str(entry.get("title_es") or "").strip(),
                         "overview": str(entry.get("overview") or "").strip(),
