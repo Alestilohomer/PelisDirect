@@ -19,6 +19,16 @@ from .tmdb_meta import (
     resolve_metadata_from_tmdb_id, resolve_tmdb_id_from_imdb,
 )
 
+try:
+    from .id_graph import (
+        enqueue_pending_trakt_op, get_bridged_imdb_for_tmdb,
+        get_pending_trakt_ops, invalidate_graph_mem, link_and_resolve_canon,
+        record_bridge, set_pending_trakt_ops,
+    )
+    _HAS_ID_GRAPH = True
+except Exception:
+    _HAS_ID_GRAPH = False
+
 _TRAKT_DB_MEM = None
 _TRAKT_DB_LOCK = threading.Lock()
 _TRAKT_PAGE_CACHE = {}
@@ -30,7 +40,7 @@ _ALIAS_MAP_MEM = {}
 _ALIAS_MAP_LOCK = threading.Lock()
 _LAST_CHECK_LOCK = threading.Lock()
 _LAST_ACTIVITY_CHECK_TS = 0.0
-TRAKT_ACTIVITY_COOLDOWN_SEC = 120.0
+TRAKT_ACTIVITY_COOLDOWN_SEC = 180.0
 
 
 def _clean_val(val):
@@ -234,6 +244,25 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
         if k and k not in keys:
             keys.append(k)
 
+    if _HAS_ID_GRAPH:
+        canon, info = link_and_resolve_canon(media_id, clean_imdb, clean_tmdb, clean_trakt, title, is_series=True, persist=False)
+        if info.get("imdb") and info["imdb"] not in keys:
+            keys.insert(0, info["imdb"])
+        if info.get("tmdb") and f"tmdb:{info['tmdb']}" not in keys:
+            keys.append(f"tmdb:{info['tmdb']}")
+        if canon:
+            graph = __import__("resources.lib.id_graph", fromlist=["load_graph"]).load_graph()
+            for al, ck in (graph.get("alias_to_canon") or {}).items():
+                if ck == canon:
+                    if al.startswith("imdb:"):
+                        v = al.split(":", 1)[1]
+                        if v not in keys:
+                            keys.append(v)
+                    elif al.startswith("tmdb:tv:"):
+                        v = f"tmdb:{al.split(':')[-1]}"
+                        if v not in keys:
+                            keys.append(v)
+
     sp = (db or {}).get("shows_progress") or {}
     sw = (db or {}).get("show_watched") or {}
     if any((k in sp) or (k in sw) for k in keys):
@@ -255,6 +284,8 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
         if ri and str(ri).startswith("tt"):
             imdb_found = str(ri).strip()
             bridge_keys.append(imdb_found)
+            if _HAS_ID_GRAPH:
+                record_bridge(imdb_found, clean_tmdb, rt_title, True)
             rt = resolve_tmdb_id_from_imdb(imdb_found, True)
             if rt and re.sub(r"\D", "", str(rt)):
                 bridge_keys.append(f"tmdb:{re.sub(r'\D', '', str(rt))}")
@@ -264,7 +295,10 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
     elif clean_imdb and not clean_tmdb:
         rt = resolve_tmdb_id_from_imdb(clean_imdb, True)
         if rt and re.sub(r"\D", "", str(rt)):
-            bridge_keys.append(f"tmdb:{re.sub(r'\D', '', str(rt))}")
+            tmdb_found = re.sub(r"\D", "", str(rt))
+            bridge_keys.append(f"tmdb:{tmdb_found}")
+            if _HAS_ID_GRAPH:
+                record_bridge(clean_imdb, tmdb_found, title, True)
 
     if alias_lookup_key:
         with _ALIAS_MAP_LOCK:
@@ -330,6 +364,81 @@ def invalidate_trakt_db_mem():
         _ALIAS_MAP_MEM.clear()
     with _TRAKT_PAGE_CACHE_LOCK:
         _TRAKT_PAGE_CACHE.clear()
+    if _HAS_ID_GRAPH:
+        invalidate_graph_mem()
+
+
+def _mirror_watched_to_kodi_library(mark_watched, imdb_id="", tmdb_id="", title="", is_series=False, season=0, episode=0):
+    """Espeja estado en MyVideos vía JSON-RPC si el ítem existe en la biblioteca local."""
+    try:
+        playcount = 1 if mark_watched else 0
+        if not is_series:
+            res = xbmc.executeJSONRPC(json.dumps({
+                "jsonrpc": "2.0", "id": 1,
+                "method": "VideoLibrary.GetMovies",
+                "params": {"properties": ["title", "imdbnumber", "uniqueid", "playcount"]},
+            }))
+            movies = ((json.loads(res).get("result") or {}).get("movies") or [])
+            target = None
+            for m in movies:
+                uids = m.get("uniqueid") or {}
+                if (imdb_id and (m.get("imdbnumber") == imdb_id or uids.get("imdb") == imdb_id)) or (
+                    tmdb_id and str(uids.get("tmdb") or "") == str(tmdb_id)
+                ):
+                    target = m
+                    break
+            if target and target.get("movieid"):
+                params = {"movieid": int(target["movieid"]), "playcount": playcount}
+                if mark_watched:
+                    params["resume"] = {"position": 0.0, "total": 0.0}
+                xbmc.executeJSONRPC(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "VideoLibrary.SetMovieDetails", "params": params}))
+        elif int(season or 0) > 0 and int(episode or 0) > 0:
+            res = xbmc.executeJSONRPC(json.dumps({
+                "jsonrpc": "2.0", "id": 1,
+                "method": "VideoLibrary.GetTVShows",
+                "params": {"properties": ["title", "imdbnumber", "uniqueid"]},
+            }))
+            shows = ((json.loads(res).get("result") or {}).get("tvshows") or [])
+            t_norm = _normalize_title_key(title)
+            matched_show = next((
+                s for s in shows
+                if (imdb_id and (s.get("imdbnumber") == imdb_id or (s.get("uniqueid") or {}).get("imdb") == imdb_id))
+                or (tmdb_id and str((s.get("uniqueid") or {}).get("tmdb") or "") == str(tmdb_id))
+                or (t_norm and _normalize_title_key(s.get("title")) == t_norm)
+            ), None)
+            if matched_show and matched_show.get("tvshowid"):
+                ep_res = xbmc.executeJSONRPC(json.dumps({
+                    "jsonrpc": "2.0", "id": 3,
+                    "method": "VideoLibrary.GetEpisodes",
+                    "params": {"tvshowid": int(matched_show["tvshowid"]), "season": int(season), "properties": ["episode"]},
+                }))
+                eps = ((json.loads(ep_res).get("result") or {}).get("episodes") or [])
+                ep_obj = next((e for e in eps if int(e.get("episode") or 0) == int(episode)), None)
+                if ep_obj and ep_obj.get("episodeid"):
+                    params = {"episodeid": int(ep_obj["episodeid"]), "playcount": playcount}
+                    if mark_watched:
+                        params["resume"] = {"position": 0.0, "total": 0.0}
+                    xbmc.executeJSONRPC(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "VideoLibrary.SetEpisodeDetails", "params": params}))
+    except Exception:
+        pass
+
+
+def flush_pending_trakt_queue(cfg):
+    if not _HAS_ID_GRAPH:
+        return
+    ops = get_pending_trakt_ops()
+    if not ops:
+        return
+    remaining = []
+    for op in ops:
+        endpoint = str(op.get("endpoint") or "").strip()
+        payload = op.get("payload")
+        if not endpoint or not isinstance(payload, dict):
+            continue
+        res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=False, timeout_sec=5.0)
+        if res is None:
+            remaining.append(op)
+    set_pending_trakt_ops(remaining)
 
 
 def _fetch_single_show_progress_remote(cfg, lookup_id):
@@ -432,6 +541,8 @@ def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_se
             s_num, e_num = int(ep.get("season") or 0), int(ep.get("number") or 0)
             if s_num > 0 and e_num > 0:
                 imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+                if _HAS_ID_GRAPH and imdb and tmdb:
+                    record_bridge(imdb, tmdb, str((entry.get("show") or {}).get("title") or ""), True)
                 if any(ck in episodes_set for ck in (([f"{imdb}:{s_num}:{e_num}"] if imdb else []) + ([f"tmdb:{tmdb}:{s_num}:{e_num}"] if tmdb else []))):
                     continue
                 rec = {"progress": pct, "playback_id": pb_id}
@@ -442,6 +553,8 @@ def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_se
         else:
             ids = ((entry.get("movie") or {}).get("ids") or {})
             imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+            if _HAS_ID_GRAPH and imdb and tmdb:
+                record_bridge(imdb, tmdb, str((entry.get("movie") or {}).get("title") or ""), False)
             if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
                 continue
             rec = {"progress": pct, "playback_id": pb_id}
@@ -474,6 +587,7 @@ def refresh_trakt_playback_only(cfg):
 def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
     global _LAST_ACTIVITY_CHECK_TS
     t_start = time.time()
+    flush_pending_trakt_queue(cfg)
     prev_db = load_trakt_db_disk(force_reload=True)
     prev_playback = prev_db.get("playback") if isinstance(prev_db.get("playback"), dict) else {}
     progress = None
@@ -496,11 +610,15 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
     movie_imdb, movie_tmdb = set(), set()
     for entry in (movies_data or []):
         if isinstance(entry, dict):
-            ids = ((entry.get("movie") or {}).get("ids") or {})
-            if str(ids.get("imdb") or "").strip():
-                movie_imdb.add(str(ids.get("imdb") or "").strip())
-            if re.sub(r"\D", "", str(ids.get("tmdb") or "")):
-                movie_tmdb.add(re.sub(r"\D", "", str(ids.get("tmdb") or "")))
+            mv = entry.get("movie") or {}
+            ids = (mv.get("ids") or {})
+            imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+            if imdb:
+                movie_imdb.add(imdb)
+            if tmdb:
+                movie_tmdb.add(tmdb)
+            if _HAS_ID_GRAPH and imdb and tmdb:
+                record_bridge(imdb, tmdb, str(mv.get("title") or ""), False)
 
     show_watched, season_watched, episodes_set, show_lookup_targets = {}, {}, set(), []
     for entry in (shows_data or []):
@@ -510,6 +628,8 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         ids = sh.get("ids") or {}
         imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
         trakt_id, sh_title = str(ids.get("trakt") or "").strip(), str(sh.get("title") or "").strip()
+        if _HAS_ID_GRAPH and imdb and tmdb:
+            record_bridge(imdb, tmdb, sh_title, True)
         base_keys = _build_show_lookup_keys(imdb, tmdb, f"trakt:{trakt_id}" if trakt_id else "", sh_title)
         total_watched_regular = 0
         for s in (entry.get("seasons") if isinstance(entry.get("seasons"), list) else []):
@@ -647,6 +767,7 @@ def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_f
         db_disk["last_check_ts"] = now_locked
         if isinstance(_TRAKT_DB_MEM, dict):
             _TRAKT_DB_MEM["last_check_ts"] = now_locked
+    flush_pending_trakt_queue(cfg)
     return True
 
 
@@ -740,7 +861,11 @@ def has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id=""):
     if prefixes and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items()):
         return True
     if clean_tmdb and not clean_imdb:
-        ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+        ri = get_bridged_imdb_for_tmdb(clean_tmdb, True) if _HAS_ID_GRAPH else ""
+        if not ri:
+            ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+            if ri and _HAS_ID_GRAPH:
+                record_bridge(str(ri).strip(), clean_tmdb, "", True)
         if ri and str(ri).startswith("tt"):
             p_imdb = f"{str(ri).strip()}:"
             return any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and str(k).startswith(p_imdb) for k, rec in (pb_map or {}).items())
@@ -754,7 +879,11 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
         sn, en = int(season), int(episode)
         keys = ([f"{clean_imdb}:{sn}:{en}"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:{sn}:{en}"] if clean_tmdb else [])
         if clean_tmdb and not clean_imdb:
-            ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+            ri = get_bridged_imdb_for_tmdb(clean_tmdb, True) if _HAS_ID_GRAPH else ""
+            if not ri:
+                ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+                if ri and _HAS_ID_GRAPH:
+                    record_bridge(str(ri).strip(), clean_tmdb, "", True)
             if ri and str(ri).startswith("tt"):
                 keys.append(f"{str(ri).strip()}:{sn}:{en}")
     else:
@@ -818,15 +947,22 @@ def _resolve_ids_for_trakt(info, media_id="", title=""):
     ids, clean_title = dict(info.get("ids") or {}), str(info.get("title") or title or "").strip()
     if not ids:
         return ids, clean_title
+    is_ser = bool(info.get("is_series"))
     if "tmdb" not in ids and ids.get("imdb"):
-        rt = resolve_tmdb_id_from_imdb(ids["imdb"], bool(info.get("is_series")))
+        rt = resolve_tmdb_id_from_imdb(ids["imdb"], is_ser)
         if rt and re.sub(r"\D", "", str(rt)):
             ids["tmdb"] = int(re.sub(r"\D", "", str(rt)))
+            if _HAS_ID_GRAPH:
+                record_bridge(ids["imdb"], str(ids["tmdb"]), clean_title, is_ser)
     elif "imdb" not in ids and ids.get("tmdb"):
-        ri, rt_title, _ = resolve_metadata_from_tmdb_id(ids["tmdb"], bool(info.get("is_series")))
+        ri = get_bridged_imdb_for_tmdb(ids["tmdb"], is_ser) if _HAS_ID_GRAPH else ""
+        if not ri:
+            ri, rt_title, _ = resolve_metadata_from_tmdb_id(ids["tmdb"], is_ser)
+            clean_title = clean_title or rt_title
         if ri and str(ri).startswith("tt"):
             ids["imdb"] = str(ri).strip()
-        clean_title = clean_title or rt_title
+            if _HAS_ID_GRAPH:
+                record_bridge(ids["imdb"], str(ids["tmdb"]), clean_title, is_ser)
     return ids, clean_title
 
 
@@ -849,10 +985,13 @@ def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", 
     def _run():
         info = parse_media_identifiers(media_id, media_type, title, season, episode)
         ids, _ = _resolve_ids_for_trakt(info, media_id, title)
-        body = _build_scrobble_payload(info, ids, max(0.0, min(100.0, round(float(progress_pct or 0.0), 2)))) if ids else None
+        pct_val = max(0.0, min(100.0, round(float(progress_pct or 0.0), 2)))
+        body = _build_scrobble_payload(info, ids, pct_val) if ids else None
         if not body:
             return False
         res, _ = trakt_request_with_headers("POST", f"/scrobble/{act}", cfg, payload=body, auth_required=True, notify_missing=False, timeout_sec=4.0)
+        if res is None and act == "stop" and _HAS_ID_GRAPH:
+            enqueue_pending_trakt_op({"endpoint": "/scrobble/stop", "payload": body})
         return res is not None
 
     if background:
@@ -1018,9 +1157,13 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
         if not silent:
             notify(ADDON_NAME, "Sin ID válido para Trakt", xbmcgui.NOTIFICATION_WARNING)
         return False
-    res = trakt_request("POST", "/sync/history" if mark_watched else "/sync/history/remove", cfg, payload=payload, auth_required=True, notify_missing=not silent)
+    endpoint = "/sync/history" if mark_watched else "/sync/history/remove"
+    res = trakt_request("POST", endpoint, cfg, payload=payload, auth_required=True, notify_missing=not silent)
+    if res is None and _HAS_ID_GRAPH:
+        enqueue_pending_trakt_op({"endpoint": endpoint, "payload": payload})
     _update_local_db_after_watched(mark_watched, media_id, media_type, title, season, episode, aired_by_season)
     clear_trakt_playback_if_present(cfg, media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), bool(info.get("is_series")), season, episode, True, clean_title or title)
+    _mirror_watched_to_kodi_library(mark_watched, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), clean_title or title, bool(info.get("is_series")), info["season"], info["episode"])
     if res is not None and info["is_series"] and info["episode"] <= 0:
         lookup_id = str(ids.get("imdb") or "").strip() or (f"tmdb:{ids['tmdb']}" if ids.get("tmdb") else "") or str(ids.get("trakt") or "")
         if lookup_id:
@@ -1031,12 +1174,15 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
                 save_trakt_db_disk(db_ref)
     invalidate_trakt_db_mem()
     trigger_kodi_widgets_refresh(delay_ms=400, allow_container_refresh=True)
-    if res is not None or not mark_watched:
+    if res is not None or not mark_watched or _HAS_ID_GRAPH:
         if not silent:
             s_num, e_num = _parse_int_safe(season, 0), _parse_int_safe(episode, 0)
             base_lbl = title or media_id
             label = f"{base_lbl} ({s_num}x{e_num:02d})" if (s_num > 0 and e_num > 0) else (f"{base_lbl} · Temporada {s_num}" if s_num > 0 else base_lbl)
-            notify(ADDON_NAME, f"Marcado como visto en Trakt: {label}" if (mark_watched and res is not None) else f"Quitado de vistos en Trakt: {label}", xbmcgui.NOTIFICATION_INFO)
+            msg = f"Marcado como visto en Trakt: {label}" if mark_watched else f"Quitado de vistos en Trakt: {label}"
+            if res is None:
+                msg = f"Guardado local (pendiente Trakt): {label}"
+            notify(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO)
         return True
     if not silent:
         notify(ADDON_NAME, "No se pudo sincronizar con Trakt", xbmcgui.NOTIFICATION_ERROR)
