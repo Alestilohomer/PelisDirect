@@ -9,9 +9,25 @@ from .storage import (
     atomic_write_json, diag, get_http_session, log,
 )
 
+try:
+    from .id_graph import record_bridge as _record_id_bridge
+    _HAS_ID_GRAPH = True
+except Exception:
+    _record_id_bridge = None
+    _HAS_ID_GRAPH = False
+
 ARTWORK_SCHEMA_VER = 2
 _ARTWORK_CACHE_MEM = None
 _ARTWORK_CACHE_LOCK = threading.RLock()
+
+
+def _safe_record_bridge(imdb_id="", tmdb_id="", title="", is_series=False):
+    if not _HAS_ID_GRAPH or not callable(_record_id_bridge):
+        return
+    try:
+        _record_id_bridge(imdb_id=imdb_id, tmdb_id=tmdb_id, title=title, is_series=is_series)
+    except Exception:
+        pass
 
 
 def load_artwork_cache(force_reload=False):
@@ -76,7 +92,10 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False, pending_updates=None):
         cache = load_artwork_cache()
         cached = (pending_updates or {}).get(cache_key) or cache.get(cache_key)
         if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
-            return str(cached.get("tmdb_id") or "").strip()
+            found_cached = str(cached.get("tmdb_id") or "").strip()
+            if found_cached:
+                _safe_record_bridge(clean_imdb, found_cached, "", bool(is_series))
+            return found_cached
     found_id = ""
     try:
         resp = get_http_session().get(
@@ -94,6 +113,8 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False, pending_updates=None):
     except Exception:
         pass
     record = {"ts": now, "tmdb_id": found_id}
+    if found_id:
+        _safe_record_bridge(clean_imdb, found_id, "", bool(is_series))
     if isinstance(pending_updates, dict):
         pending_updates[cache_key] = record
     else:
@@ -108,9 +129,21 @@ def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
     clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
     if not clean_tmdb:
         return "", "", ""
+    ep_type = "tv" if is_series else "movie"
+    now = time.time()
+    cache_key = f"tmdb2imdb:{ep_type}:{clean_tmdb}"
+    with _ARTWORK_CACHE_LOCK:
+        cache = load_artwork_cache()
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < ARTWORK_CACHE_TTL:
+            imdb_c = str(cached.get("imdb_id") or "").strip()
+            title_c = str(cached.get("title") or "").strip()
+            if imdb_c:
+                _safe_record_bridge(imdb_c, clean_tmdb, title_c, bool(is_series))
+            return imdb_c, title_c, ""
     try:
         resp = get_http_session().get(
-            f"https://api.themoviedb.org/3/{'tv' if is_series else 'movie'}/{clean_tmdb}",
+            f"https://api.themoviedb.org/3/{ep_type}/{clean_tmdb}",
             params={"api_key": TMDB_PUBLIC_API_KEY, "language": "es-ES", "append_to_response": "external_ids"},
             timeout=10,
         )
@@ -119,6 +152,12 @@ def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
             ext = data.get("external_ids") or {}
             imdb_id = str(ext.get("imdb_id") or data.get("imdb_id") or "").strip()
             title = str(data.get("title") or data.get("name") or "").strip()
+            with _ARTWORK_CACHE_LOCK:
+                cache = dict(load_artwork_cache())
+                cache[cache_key] = {"ts": now, "imdb_id": imdb_id, "title": title}
+                save_artwork_cache(cache)
+            if imdb_id:
+                _safe_record_bridge(imdb_id, clean_tmdb, title, bool(is_series))
             return imdb_id, title, ""
     except Exception:
         pass
@@ -190,8 +229,11 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
         cache = load_artwork_cache()
         entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
         if _entry_is_v2_fresh(entry, now):
+            title_cached = str(entry.get("title_es") or "").strip()
+            if imdb_id:
+                _safe_record_bridge(imdb_id, clean_id, title_cached, bool(is_series))
             return {
-                "title_es": str(entry.get("title_es") or "").strip(),
+                "title_es": title_cached,
                 "overview": str(entry.get("overview") or "").strip(),
                 "clearlogo": str(entry.get("clearlogo") or "").strip(),
                 "poster": str(entry.get("poster") or "").strip(),
@@ -278,6 +320,8 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
         "year": year_val, "runtime_sec": runtime_sec, "genres": genres_list,
         "seasons_meta": seasons_meta, "status": status_str, "in_production": in_production,
     }
+    if imdb_id:
+        _safe_record_bridge(imdb_id, clean_id, title_es, bool(is_series))
     if dirty:
         updated = dict(entry)
         updated["ts"] = now
@@ -326,8 +370,11 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
             if tmdb_id:
                 entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
                 if _entry_is_v2_fresh(entry, now):
+                    title_cached = str(entry.get("title_es") or "").strip()
+                    if imdb_id:
+                        _safe_record_bridge(imdb_id, tmdb_id, title_cached, is_series)
                     enriched_by_idx[idx] = {
-                        "title_es": str(entry.get("title_es") or "").strip(),
+                        "title_es": title_cached,
                         "overview": str(entry.get("overview") or "").strip(),
                         "clearlogo": str(entry.get("clearlogo") or "").strip(),
                         "poster": str(entry.get("poster") or "").strip(),
