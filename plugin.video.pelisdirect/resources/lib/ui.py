@@ -204,7 +204,7 @@ def configure_dialog(prompt_if_missing=False):
         return None
     new_reborn_url = dialog.input("URL del manifest.json de Reborn (opcional)", defaultt=cfg["reborn_manifest_url"], type=xbmcgui.INPUT_ALPHANUM)
     cfg["manifest_url"] = str(new_pelis_url or cfg["manifest_url"]).strip()
-    cfg["reborn_manifest_url"] = str(new_reborn_url if new_reborn_url is not False else cfg["reborn_manifest_url"]).strip()
+    cfg["reborn_manifest_url"] = str(new_reborn_url if new_reborn_url is False else cfg["reborn_manifest_url"]).strip()
 
     existing_extras = normalize_extra_catalog_urls(cfg.get("extra_catalog_urls") or [])
     if dialog.yesno("Catálogos extra", "¿Deseas añadir o revisar URLs extra de catálogos?"):
@@ -1235,12 +1235,6 @@ def list_series_seasons(handle, addon_url, cfg, params):
         close_handle(handle, succeeded=False)
         return
 
-    toggle_state = (int(time.time()) // 4) % 2 == 1
-    try:
-        xbmcgui.Window(10000).setProperty("PelisDirect.SeasonAlt", "1" if toggle_state else "0")
-    except Exception:
-        pass
-
     for s_num in seasons_found:
         s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
         air_date = str(s_info.get("air_date") or season_dates.get(s_num) or "").strip()[:10]
@@ -1250,7 +1244,7 @@ def list_series_seasons(handle, addon_url, cfg, params):
         s_poster = str(s_info.get("poster") or poster).strip()
         s_watched_cnt = max(get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, s_num), get_season_watched_count(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, s_num))
         ratio_lbl = f"{s_watched_cnt}/{ep_total}" if ep_total > 0 else f"{s_watched_cnt}/?"
-        sub_lbl = ratio_lbl if (toggle_state and (s_watched_cnt > 0 or ep_total > 0)) else (air_date or ratio_lbl)
+        sub_lbl = air_date or ratio_lbl
         li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=sub_lbl)
         li.setProperty("SeasonAirDate", air_date)
         li.setProperty("SeasonWatchedRatio", ratio_lbl)
@@ -1625,7 +1619,13 @@ def play_media(handle, addon_url, cfg, params):
     dur_param = clean_val(params.get("duration_sec"))
     if direct_media_id:
         media_id = bridge_foreign_id_to_pelis(cfg, direct_media_id, meta_type, series_title or title)
-        media_type = direct_media_type if direct_media_type in ("movie", "series") else ("series" if media_id.count(":") >= 3 else "movie")
+        has_ep_coords = parse_int_safe(season, 0) > 0 and parse_int_safe(episode, 0) > 0
+        if direct_media_type in ("movie", "series"):
+            media_type = direct_media_type
+        elif meta_type in ("series", "tv", "show", "episode", "anime.series") or has_ep_coords:
+            media_type = "series"
+        else:
+            media_type = "movie"
     else:
         log_ctx = _read_last_tmdbhelper_play_from_log()
         imdb_id = clean_val(params.get("imdb_id") or params.get("imdb")) or clean_val(log_ctx.get("imdb_id"))
