@@ -111,13 +111,14 @@ def atomic_write_json(target_path, data):
     os.makedirs(DATA_DIR, exist_ok=True)
     lock_path = f"{target_path}.lock"
     tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    payload = dict(data) if isinstance(data, dict) else data
     lock_fd = None
     try:
         lock_fd = open(lock_path, "a+", encoding="utf-8")
         if fcntl is not None:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+            json.dump(payload, f, ensure_ascii=False)
             f.flush()
             try:
                 os.fsync(f.fileno())
@@ -186,7 +187,7 @@ def sync_from_kodi_settings(cfg):
             changed = True
 
     for bkey in ("resolve_unrestricted", "show_filter_in_catalogs", "filter_empty_episodes"):
-        raw = addon.getSetting(bkey)
+        raw = str(addon.getSetting(bkey) or "").strip()
         if raw != "":
             parsed = _parse_bool_setting(raw, bool(updated.get(bkey, False)))
             if parsed != bool(updated.get(bkey, False)):
@@ -194,6 +195,23 @@ def sync_from_kodi_settings(cfg):
                 changed = True
 
     return updated, changed
+
+
+def _push_config_to_kodi_settings(clean_cfg):
+    try:
+        addon = xbmcaddon.Addon(ADDON_ID)
+    except Exception:
+        return
+    for key in ("manifest_url", "reborn_manifest_url", "ad_apikey"):
+        try:
+            addon.setSetting(key, str(clean_cfg.get(key) or "").strip())
+        except Exception:
+            pass
+    for bkey in ("resolve_unrestricted", "show_filter_in_catalogs", "filter_empty_episodes"):
+        try:
+            addon.setSetting(bkey, "true" if bool(clean_cfg.get(bkey, False)) else "false")
+        except Exception:
+            pass
 
 
 def load_config():
@@ -219,11 +237,11 @@ def load_config():
 
     cfg, changed = sync_from_kodi_settings(cfg)
     if changed:
-        save_config(cfg)
+        save_config(cfg, push_to_kodi=False)
     return cfg
 
 
-def save_config(cfg):
+def save_config(cfg, push_to_kodi=True):
     clean_cfg = {
         "manifest_url": str(cfg.get("manifest_url") or "").strip(),
         "reborn_manifest_url": str(cfg.get("reborn_manifest_url") or "").strip(),
@@ -236,7 +254,10 @@ def save_config(cfg):
     for k in ("trakt_client_id", "trakt_client_secret"):
         if str(cfg.get(k) or "").strip():
             clean_cfg[k] = str(cfg.get(k)).strip()
-    return atomic_write_json(CONFIG_PATH, clean_cfg)
+    ok = atomic_write_json(CONFIG_PATH, clean_cfg)
+    if ok and push_to_kodi:
+        _push_config_to_kodi_settings(clean_cfg)
+    return ok
 
 
 def load_provider_health(force_reload=False):
