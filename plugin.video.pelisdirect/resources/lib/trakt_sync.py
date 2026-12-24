@@ -26,6 +26,8 @@ _TRAKT_PAGE_CACHE_LOCK = threading.Lock()
 TRAKT_PAGE_CACHE_TTL = 180.0
 _MONITOR_GEN = 0
 _MONITOR_LOCK = threading.Lock()
+_ALIAS_MAP_MEM = {}
+_ALIAS_MAP_LOCK = threading.Lock()
 
 
 def _clean_val(val):
@@ -216,23 +218,60 @@ def _extract_alias_ids(media_id="", imdb_id="", tmdb_id=""):
     return clean_imdb, clean_tmdb, clean_trakt
 
 
-def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
-    keys = []
+def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title=""):
     clean_imdb, clean_tmdb, clean_trakt = _extract_alias_ids(media_id, imdb_id, tmdb_id)
-    if clean_imdb:
-        keys.append(clean_imdb)
-    if clean_tmdb:
-        keys.append(f"tmdb:{clean_tmdb}")
-    if clean_trakt:
-        keys.append(f"trakt:{clean_trakt}")
     t_key = _normalize_title_key(title)
-    if t_key:
-        keys.append(f"title:{t_key}")
-    dedup = []
-    for k in keys:
-        if k not in dedup:
-            dedup.append(k)
-    return dedup
+    keys = []
+    for k in (
+        clean_imdb,
+        f"tmdb:{clean_tmdb}" if clean_tmdb else "",
+        f"trakt:{clean_trakt}" if clean_trakt else "",
+        f"title:{t_key}" if t_key else "",
+    ):
+        if k and k not in keys:
+            keys.append(k)
+
+    sp = (db or {}).get("shows_progress") or {}
+    sw = (db or {}).get("show_watched") or {}
+    known_present = any((k in sp) or (k in sw) for k in keys)
+    if known_present:
+        return keys
+
+    alias_lookup_key = f"tmdb:{clean_tmdb}" if clean_tmdb else (clean_imdb or (f"title:{t_key}" if t_key else ""))
+    if alias_lookup_key:
+        with _ALIAS_MAP_LOCK:
+            mapped = _ALIAS_MAP_MEM.get(alias_lookup_key)
+        if isinstance(mapped, list):
+            for mk in mapped:
+                if mk not in keys:
+                    keys.append(mk)
+            return keys
+
+    bridge_keys = []
+    if clean_tmdb and not clean_imdb:
+        ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
+        if ri and str(ri).startswith("tt"):
+            bridge_keys.append(str(ri).strip())
+            rt = resolve_tmdb_id_from_imdb(str(ri).strip(), True)
+            if rt and re.sub(r"\D", "", str(rt)):
+                bridge_keys.append(f"tmdb:{re.sub(r'\D', '', str(rt))}")
+    elif clean_imdb and not clean_tmdb:
+        rt = resolve_tmdb_id_from_imdb(clean_imdb, True)
+        if rt and re.sub(r"\D", "", str(rt)):
+            bridge_keys.append(f"tmdb:{re.sub(r'\D', '', str(rt))}")
+
+    if alias_lookup_key:
+        with _ALIAS_MAP_LOCK:
+            _ALIAS_MAP_MEM[alias_lookup_key] = list(bridge_keys)
+    for bk in bridge_keys:
+        if bk not in keys:
+            keys.append(bk)
+    return keys
+
+
+def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
+    db = _TRAKT_DB_MEM if isinstance(_TRAKT_DB_MEM, dict) else {}
+    return _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
 
 
 def load_trakt_db_disk(force_reload=False):
@@ -269,6 +308,8 @@ def invalidate_trakt_db_mem():
     global _TRAKT_DB_MEM
     with _TRAKT_DB_LOCK:
         _TRAKT_DB_MEM = None
+    with _ALIAS_MAP_LOCK:
+        _ALIAS_MAP_MEM.clear()
     with _TRAKT_PAGE_CACHE_LOCK:
         _TRAKT_PAGE_CACHE.clear()
 
@@ -511,6 +552,8 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         "show_watched": show_watched, "season_watched": season_watched,
         "episodes": sorted(episodes_set), "shows_progress": shows_progress, "playback": pb_map,
     })
+    with _ALIAS_MAP_LOCK:
+        _ALIAS_MAP_MEM.clear()
     with _TRAKT_PAGE_CACHE_LOCK:
         _TRAKT_PAGE_CACHE.clear()
     if progress is not None:
@@ -579,8 +622,9 @@ def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_f
 
 def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
     ensure_trakt_db_fresh(cfg, False, False, False)
-    sp = (load_trakt_db_disk().get("shows_progress") or {})
-    for k in _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title):
+    db = load_trakt_db_disk()
+    sp = (db.get("shows_progress") or {})
+    for k in _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title):
         if isinstance(sp.get(k), dict):
             rec = sp[k]
             return {
@@ -618,7 +662,8 @@ def _count_episodes_from_sets_for_show(episodes_set, keys, season=0):
 
 def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
     watched = get_trakt_watched_sets(cfg)
-    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
+    db = load_trakt_db_disk()
+    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
     best_w = max([int(watched["show_watched"].get(k) or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, 0)])
     if best_w > 0:
         return best_w
@@ -631,7 +676,8 @@ def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="",
     if s_num <= 0:
         return 0
     watched = get_trakt_watched_sets(cfg)
-    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
+    db = load_trakt_db_disk()
+    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
     best_cnt = max([int(watched["season_watched"].get(f"{k}:{s_num}") or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, s_num)])
     if best_cnt > 0:
         return best_cnt
@@ -645,7 +691,8 @@ def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="",
     if not is_series:
         return bool((clean_imdb and clean_imdb in watched["movie_imdb"]) or (clean_tmdb and clean_tmdb in watched["movie_tmdb"]))
     s_num, e_num = int(season or 0), int(episode or 0)
-    keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
+    db = load_trakt_db_disk()
+    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
     if s_num > 0 and e_num > 0:
         return any(f"{k}:{s_num}:{e_num}" in watched["episodes"] for k in keys) or (f"{s_num}:{e_num}" in (_get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title).get("episodes") or set()))
     tot = int(total_episodes or 0)
