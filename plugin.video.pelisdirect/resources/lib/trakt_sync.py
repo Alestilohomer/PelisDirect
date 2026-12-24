@@ -11,18 +11,13 @@ from .storage import (
     ADDON_NAME, DATA_DIR, TRAKT_API_URL, TRAKT_AUTH_PATH, TRAKT_AUTO_CHECK_SECONDS,
     TRAKT_DB_PATH, TRAKT_FULL_SYNC_SECONDS, TRAKT_MAX_PAGES, TRAKT_PAGE_LIMIT,
     TRAKT_PROGRESS_MIN_THRESHOLD, TRAKT_SYNC_LOCK_PATH, TRAKT_WATCH_THRESHOLD,
-    atomic_write_json, diag, get_http_session, log, notify,
+    atomic_write_json, diag, fcntl, get_http_session, log, notify,
     trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
     extract_imdb_id, extract_tmdb_id,
     resolve_metadata_from_tmdb_id, resolve_tmdb_id_from_imdb,
 )
-
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 
 _TRAKT_DB_MEM = None
 _TRAKT_DB_LOCK = threading.Lock()
@@ -533,11 +528,14 @@ def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_f
         return True
     acts = trakt_request("GET", "/sync/last_activities", cfg, auth_required=True, notify_missing=False, timeout_sec=5.0)
     db = load_trakt_db_disk(force_reload=True)
-    db["last_check_ts"] = now
     if isinstance(acts, dict) and acts != (db.get("activities") or {}):
+        db["last_check_ts"] = now
         save_trakt_db_disk(db)
         return sync_trakt_database(cfg, show_progress=show_progress, notify_result=notify_result)[0]
-    save_trakt_db_disk(db)
+    with _TRAKT_DB_LOCK:
+        db["last_check_ts"] = now
+        if isinstance(_TRAKT_DB_MEM, dict):
+            _TRAKT_DB_MEM["last_check_ts"] = now
     return True
 
 
@@ -748,25 +746,6 @@ def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", 
     return _run()
 
 
-def send_trakt_playback_progress(cfg, progress_pct, media_id="", media_type="movie", title="", season="", episode=""):
-    info = parse_media_identifiers(media_id, media_type, title, season, episode)
-    ids, _ = _resolve_ids_for_trakt(info, media_id, title)
-    if not ids:
-        return False
-    db = load_trakt_db_disk(force_reload=True)
-    pb = dict(db.get("playback") or {})
-    rec = {"progress": max(1.0, min(89.9, round(float(progress_pct), 2))), "playback_id": None}
-    if info["is_series"]:
-        for k in (([f"{ids['imdb']}:{info['season']}:{info['episode']}"] if ids.get("imdb") else []) + ([f"tmdb:{ids['tmdb']}:{info['season']}:{info['episode']}"] if ids.get("tmdb") else [])):
-            pb[k] = rec
-    else:
-        for k in (([ids["imdb"]] if ids.get("imdb") else []) + ([f"tmdb:{ids['tmdb']}"] if ids.get("tmdb") else [])):
-            pb[k] = rec
-    db["playback"], db["last_check_ts"] = pb, time.time()
-    save_trakt_db_disk(db)
-    return True
-
-
 def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, delete_remote=False, title=""):
     db = load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
@@ -966,12 +945,12 @@ def authorize_trakt_dialog(cfg):
     except Exception as exc:
         log(f"Error solicitando código de Trakt: {exc}", xbmc.LOGERROR)
         notify(ADDON_NAME, "No se pudo solicitar el código de Trakt", xbmcgui.NOTIFICATION_ERROR)
-        return
+        return False
     device_code, user_code = str(code_data.get("device_code") or "").strip(), str(code_data.get("user_code") or "").strip()
     verification_url = str(code_data.get("verification_url") or "https://trakt.tv/activate").strip()
     interval, expires_in = max(2, int(code_data.get("interval") or 5)), int(code_data.get("expires_in") or 300)
     if not device_code or not user_code:
-        return
+        return False
     progress = xbmcgui.DialogProgress()
     progress.create("Autorizando Trakt", f"Web: {verification_url}\nPIN: {user_code}")
     deadline, authorized = time.time() + min(expires_in, 300), False
@@ -1007,8 +986,9 @@ def authorize_trakt_dialog(cfg):
         if sync_trakt_database(cfg, True, True)[0]:
             invalidate_trakt_db_mem()
             trigger_kodi_widgets_refresh(delay_ms=300, allow_container_refresh=False)
-    else:
-        notify(ADDON_NAME, "Autorización de Trakt cancelada o caducada", xbmcgui.NOTIFICATION_WARNING)
+        return True
+    notify(ADDON_NAME, "Autorización de Trakt cancelada o caducada", xbmcgui.NOTIFICATION_WARNING)
+    return False
 
 
 def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", season="", episode="", resume_start_sec=0.0, on_completed_next_episode=None):
@@ -1027,7 +1007,6 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
             return
         player = xbmc.Player()
         saw_playback, active_seconds, start_sent = False, 0, False
-        seeked_done = float(resume_start_sec or 0.0) <= 5.0
         last_progress, max_progress = None, 0.0
         clean_show_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", str(title or "")).strip() or title
         for _ in range(14400):
@@ -1042,15 +1021,6 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
             active_seconds += 1
             try:
                 total_time = float(player.getTotalTime() or 0.0)
-                if not seeked_done and float(resume_start_sec or 0.0) > 5.0:
-                    if total_time > 30.0:
-                        target_seek = min(float(resume_start_sec), max(0.0, total_time - 15.0))
-                        if target_seek > 5.0:
-                            xbmc.sleep(400)
-                            player.seekTime(target_seek)
-                        seeked_done = True
-                    elif active_seconds >= 4:
-                        seeked_done = True
                 curr_time = float(player.getTime() or 0.0)
                 if total_time > 0 and curr_time >= 0:
                     ratio = curr_time / total_time
@@ -1068,18 +1038,14 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
         final_ratio = float(last_progress or 0.0)
         if max_progress >= TRAKT_WATCH_THRESHOLD:
             if start_sent:
-                send_trakt_scrobble_action("stop", cfg, min(100.0, max_progress * 100.0), media_id, media_type, clean_show_title, season, episode, False)
+                send_trakt_scrobble_action("stop", cfg, min(100.0, max(max_progress, final_ratio) * 100.0), media_id, media_type, clean_show_title, season, episode, False)
             ok = send_trakt_watched_state(cfg, True, media_id, media_type, clean_show_title, season, episode, silent=True)
             if callable(on_completed_next_episode):
                 on_completed_next_episode()
             elif ok:
                 invalidate_trakt_db_mem()
                 trigger_kodi_widgets_refresh(delay_ms=1100, allow_container_refresh=False)
-        elif final_ratio >= TRAKT_PROGRESS_MIN_THRESHOLD:
-            if start_sent:
-                send_trakt_scrobble_action("stop", cfg, min(89.9, final_ratio * 100.0), media_id, media_type, clean_show_title, season, episode, False)
-            if send_trakt_playback_progress(cfg, final_ratio * 100.0, media_id, media_type, clean_show_title, season, episode):
-                invalidate_trakt_db_mem()
-                trigger_kodi_widgets_refresh(delay_ms=1100, allow_container_refresh=False)
+        elif start_sent:
+            send_trakt_scrobble_action("stop", cfg, min(89.9, max(0.0, final_ratio) * 100.0), media_id, media_type, clean_show_title, season, episode, False)
 
     threading.Thread(target=_worker, daemon=True).start()
