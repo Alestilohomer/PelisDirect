@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ _TRAKT_DB_MEM = None
 _TRAKT_DB_LOCK = threading.Lock()
 _TRAKT_PAGE_CACHE = {}
 _TRAKT_PAGE_CACHE_LOCK = threading.Lock()
+TRAKT_PAGE_CACHE_PATH = os.path.join(DATA_DIR, "trakt_page_cache.json")
 TRAKT_PAGE_CACHE_TTL = 180.0
 _MONITOR_GEN = 0
 _MONITOR_LOCK = threading.Lock()
@@ -163,15 +165,45 @@ def trakt_request(method, path, cfg, params=None, payload=None, auth_required=Tr
     return parsed
 
 
+def _load_trakt_page_cache_disk():
+    if os.path.exists(TRAKT_PAGE_CACHE_PATH):
+        try:
+            with open(TRAKT_PAGE_CACHE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _clear_trakt_page_cache_all():
+    with _TRAKT_PAGE_CACHE_LOCK:
+        _TRAKT_PAGE_CACHE.clear()
+        try:
+            if os.path.exists(TRAKT_PAGE_CACHE_PATH):
+                os.remove(TRAKT_PAGE_CACHE_PATH)
+        except Exception:
+            pass
+
+
 def trakt_fetch_paginated(path, cfg, base_params=None, limit=TRAKT_PAGE_LIMIT, max_pages=TRAKT_MAX_PAGES, timeout_sec=8.0, cache_ttl=TRAKT_PAGE_CACHE_TTL):
-    p_key = (path, tuple(sorted((base_params or {}).items())), int(limit or TRAKT_PAGE_LIMIT))
+    raw_key = json.dumps({"p": path, "q": sorted((base_params or {}).items()), "l": int(limit or TRAKT_PAGE_LIMIT)}, sort_keys=True)
+    p_key = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()
     now = time.time()
     if cache_ttl > 0:
         with _TRAKT_PAGE_CACHE_LOCK:
             cached = _TRAKT_PAGE_CACHE.get(p_key)
             if isinstance(cached, tuple) and (now - cached[0]) < cache_ttl:
-                diag(f"Trakt cache hit {path}")
+                diag(f"Trakt cache hit mem {path}")
                 return list(cached[1])
+            disk_store = _load_trakt_page_cache_disk()
+            d_entry = disk_store.get(p_key)
+            if isinstance(d_entry, dict) and (now - float(d_entry.get("ts") or 0.0)) < cache_ttl and isinstance(d_entry.get("items"), list):
+                _TRAKT_PAGE_CACHE[p_key] = (float(d_entry["ts"]), list(d_entry["items"]))
+                diag(f"Trakt cache hit disk {path}")
+                return list(d_entry["items"])
+
     all_items, page, page_limit = [], 1, max(1, int(limit or TRAKT_PAGE_LIMIT))
     while page <= max_pages:
         q_params = dict(base_params or {})
@@ -186,9 +218,14 @@ def trakt_fetch_paginated(path, cfg, base_params=None, limit=TRAKT_PAGE_LIMIT, m
         if (total_pages_hdr > 0 and page >= total_pages_hdr) or len(data) < page_limit:
             break
         page += 1
+
     if cache_ttl > 0 and isinstance(all_items, list):
+        ts_now = time.time()
         with _TRAKT_PAGE_CACHE_LOCK:
-            _TRAKT_PAGE_CACHE[p_key] = (time.time(), list(all_items))
+            _TRAKT_PAGE_CACHE[p_key] = (ts_now, list(all_items))
+            disk_store = _load_trakt_page_cache_disk()
+            disk_store[p_key] = {"ts": ts_now, "items": list(all_items)}
+            atomic_write_json(TRAKT_PAGE_CACHE_PATH, disk_store)
     return all_items
 
 
@@ -249,7 +286,7 @@ def save_trakt_db_disk(db_obj):
         clean = _empty_trakt_db()
         if isinstance(db_obj, dict):
             clean.update(db_obj)
-        _TRAKT_DB_MEM = clean
+        _TRAKT_DB_MEM = dict(clean)
         atomic_write_json(TRAKT_DB_PATH, clean)
 
 
@@ -257,8 +294,7 @@ def invalidate_trakt_db_mem():
     global _TRAKT_DB_MEM
     with _TRAKT_DB_LOCK:
         _TRAKT_DB_MEM = None
-    with _TRAKT_PAGE_CACHE_LOCK:
-        _TRAKT_PAGE_CACHE.clear()
+    _clear_trakt_page_cache_all()
 
 
 def _fetch_single_show_progress_remote(cfg, lookup_id):
@@ -360,13 +396,13 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         except Exception:
             progress = None
     acts = trakt_request("GET", "/sync/last_activities", cfg, auth_required=True, notify_missing=False, timeout_sec=6.0)
-    movies_data = trakt_fetch_paginated("/sync/watched/movies", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=8.0)
+    movies_data = trakt_fetch_paginated("/sync/watched/movies", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=8.0, cache_ttl=0.0)
     if progress is not None:
         progress.update(35, "Consultando series y episodios vistos...")
-    shows_data = trakt_fetch_paginated("/sync/watched/shows", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=8.0)
+    shows_data = trakt_fetch_paginated("/sync/watched/shows", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=8.0, cache_ttl=0.0)
     if progress is not None:
         progress.update(55, "Consultando progresos de reproducción...")
-    pb_data = trakt_fetch_paginated("/sync/playback", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=6.0)
+    pb_data = trakt_fetch_paginated("/sync/playback", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=6.0, cache_ttl=0.0)
 
     movie_imdb, movie_tmdb = set(), set()
     for entry in (movies_data or []):
@@ -478,8 +514,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         "show_watched": show_watched, "season_watched": season_watched,
         "episodes": sorted(episodes_set), "shows_progress": shows_progress, "playback": pb_map,
     })
-    with _TRAKT_PAGE_CACHE_LOCK:
-        _TRAKT_PAGE_CACHE.clear()
+    _clear_trakt_page_cache_all()
     if progress is not None:
         try:
             progress.update(100, "Sincronización completada.")
@@ -807,8 +842,7 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
             notify(ADDON_NAME, "Sin ID válido para restablecer progreso", xbmcgui.NOTIFICATION_WARNING)
         return False
     clear_trakt_playback_if_present(cfg, media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), bool(info.get("is_series")), info.get("season") or season, info.get("episode") or episode, True, clean_title or title)
-    with _TRAKT_PAGE_CACHE_LOCK:
-        _TRAKT_PAGE_CACHE.clear()
+    _clear_trakt_page_cache_all()
     if not silent:
         notify(ADDON_NAME, f"Progreso restablecido: {clean_title or title or media_id}", xbmcgui.NOTIFICATION_INFO)
     return True
@@ -938,8 +972,7 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
                 db_ref = load_trakt_db_disk(force_reload=True)
                 _apply_single_show_progress_to_db(db_ref, _build_show_lookup_keys(media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), clean_title or title), p_res)
                 save_trakt_db_disk(db_ref)
-    with _TRAKT_PAGE_CACHE_LOCK:
-        _TRAKT_PAGE_CACHE.clear()
+    _clear_trakt_page_cache_all()
     if res is not None or not mark_watched:
         if not silent:
             s_num, e_num = _parse_int_safe(season, 0), _parse_int_safe(episode, 0)
