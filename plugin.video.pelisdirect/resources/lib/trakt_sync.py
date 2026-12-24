@@ -251,8 +251,9 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
     if clean_tmdb and not clean_imdb:
         ri, _, _ = resolve_metadata_from_tmdb_id(clean_tmdb, True)
         if ri and str(ri).startswith("tt"):
-            bridge_keys.append(str(ri).strip())
-            rt = resolve_tmdb_id_from_imdb(str(ri).strip(), True)
+            imdb_found = str(ri).strip()
+            bridge_keys.append(imdb_found)
+            rt = resolve_tmdb_id_from_imdb(imdb_found, True)
             if rt and re.sub(r"\D", "", str(rt)):
                 bridge_keys.append(f"tmdb:{re.sub(r'\D', '', str(rt))}")
     elif clean_imdb and not clean_tmdb:
