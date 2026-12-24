@@ -161,6 +161,15 @@ def extra_catalog_source_key(url):
     return f"extra_{digest}"
 
 
+def _parse_bool_setting(raw_val, default=False):
+    s = str(raw_val if raw_val is not None else "").strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    return bool(default)
+
+
 def sync_from_kodi_settings(cfg):
     try:
         addon = xbmcaddon.Addon(ADDON_ID)
@@ -175,6 +184,14 @@ def sync_from_kodi_settings(cfg):
         if val and val != str(updated.get(key) or "").strip():
             updated[key] = val
             changed = True
+
+    for bkey in ("resolve_unrestricted", "show_filter_in_catalogs", "filter_empty_episodes"):
+        raw = addon.getSetting(bkey)
+        if raw != "":
+            parsed = _parse_bool_setting(raw, bool(updated.get(bkey, False)))
+            if parsed != bool(updated.get(bkey, False)):
+                updated[bkey] = parsed
+                changed = True
 
     return updated, changed
 
@@ -227,7 +244,11 @@ def load_provider_health(force_reload=False):
 
 
 def save_provider_health(health_dict):
-    pass
+    try:
+        if not health_dict and os.path.exists(PROVIDER_HEALTH_PATH):
+            os.remove(PROVIDER_HEALTH_PATH)
+    except Exception:
+        pass
 
 
 def is_provider_in_cooldown(source_key, ignore_cooldown=False):
