@@ -422,7 +422,8 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         except Exception:
             pass
     info_tag.setMediaType(default_mediatype)
-    tmdb_id, imdb_id = extract_tmdb_id(meta_obj), extract_imdb_id(meta_obj)
+    tmdb_id = extract_tmdb_id(meta_obj) or str(t_info.get("tmdb_id") or "").strip()
+    imdb_id = extract_imdb_id(meta_obj) or str(t_info.get("imdb_id") or "").strip()
     uids = {k: v for k, v in (("tmdb", tmdb_id), ("imdb", imdb_id)) if v}
     if uids:
         info_tag.setUniqueIDs(uids, "tmdb" if tmdb_id else "imdb")
@@ -796,8 +797,10 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         if not isinstance(meta, dict) or not str(meta.get("id") or "").strip():
             continue
         item_id, item_type = str(meta.get("id") or "").strip(), str(meta.get("type") or default_type).strip().lower()
-        canonical_id = extract_pelis_compatible_id(meta, item_id) or item_id
         t_info = tmdb_by_idx.get(idx) if isinstance(tmdb_by_idx.get(idx), dict) else {}
+        tmdb_id = extract_tmdb_id(meta) or str(t_info.get("tmdb_id") or "").strip()
+        imdb_id = extract_imdb_id(meta) or str(t_info.get("imdb_id") or "").strip()
+        canonical_id = extract_pelis_compatible_id(meta, imdb_id or (f"tmdb:{tmdb_id}" if tmdb_id else item_id)) or item_id
         base_title = str(t_info.get("title_es") or meta.get("name") or meta.get("title") or "Sin título").strip()
         orig_title = str(meta.get("orig_title") or meta.get("name") or meta.get("title") or base_title).strip()
         poster_url = str(t_info.get("poster") or meta.get("poster") or "").strip()
@@ -805,7 +808,6 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         clearlogo_url = str(t_info.get("clearlogo") or "").strip()
         year_val = int(t_info.get("year") or 0) or extract_year_value(meta)
         is_series = item_type in ("series", "tv", "show", "anime", "anime.series")
-        tmdb_id, imdb_id = extract_tmdb_id(meta), extract_imdb_id(meta)
         duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta)
         watched_flag, resume_info, show_watched_eps, show_total_eps, has_series_pb = False, None, 0, 0, False
         if is_series:
@@ -817,8 +819,8 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         else:
             watched_flag, resume_info, _, _ = _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title, False, duration_sec, pb_map, has_trakt)
 
-        has_series_progress = is_series and ((show_watched_eps > 0 and not watched_flag) or has_series_pb)
-        want_next_ep = is_series and (from_progress or (smart_resume and has_series_progress))
+        has_series_progress = is_series and (show_watched_eps > 0 or has_series_pb)
+        want_next_ep = is_series and (from_progress or (smart_resume and has_series_progress and not watched_flag))
         row_idx = len(rows_data)
         rows_data.append({
             "meta": meta, "item_id": item_id, "canonical_id": canonical_id, "item_type": item_type, "t_info": t_info,
@@ -1346,7 +1348,10 @@ def list_season_episodes(handle, addon_url, cfg, params):
     for ep in episodes:
         en = parse_int_safe(ep.get("episode"), 0)
         if en > 0:
-            wf = bool(is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, orig_show_title, True, target_season, en) or is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, series_title_es, True, target_season, en))
+            wf = bool(
+                is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, orig_show_title, True, target_season, en)
+                or is_item_watched_in_trakt(cfg, resolved_base_id or series_id, imdb_id, tmdb_id, series_title_es, True, target_season, en)
+            )
             watched_by_ep_num[en] = wf
             if wf:
                 watched_ep_nums.add(en)
