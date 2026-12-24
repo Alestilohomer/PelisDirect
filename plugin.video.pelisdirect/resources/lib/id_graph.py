@@ -1,23 +1,35 @@
+import json
 import os
 import re
 import threading
 import time
 import urllib.parse
-from .storage import DATA_DIR, atomic_write_json, load_json_safe
+from .storage import DATA_DIR, atomic_write_json
 
 ID_GRAPH_PATH = os.path.join(DATA_DIR, "id_graph.json")
-BRIDGE_TTL_SEC = 86400 * 14  # 14 días para puentes imdb <-> tmdb
+BRIDGE_TTL_SEC = 86400 * 14
 
 _LOCK = threading.Lock()
 _MEM = None
 
 
+def _load_json_safe(path, default):
+    if not path or not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except Exception:
+        return default
+
+
 def _empty_graph():
     return {
-        "alias_to_canon": {},      # "imdb:tt..." / "tmdb:tv:165314" / "trakt:123" / "title:slug|2021" -> canon_key
-        "canon_info": {},          # canon_key -> {"media_type": "movie"|"series", "imdb": "", "tmdb": "", "trakt": "", "title": "", "year": 0}
-        "bridges": {},             # "tmdb:tv:107113" -> {"imdb": "tt11691774", "tmdb": "107113", "title": "...", "ts": 0.0}
-        "pending_queue": [],       # cola de operaciones Trakt fallidas para reconciliar
+        "alias_to_canon": {},
+        "canon_info": {},
+        "bridges": {},
+        "pending_queue": [],
     }
 
 
@@ -47,7 +59,7 @@ def load_graph(force_reload=False):
     with _LOCK:
         if not force_reload and isinstance(_MEM, dict):
             return _MEM
-        data = load_json_safe(ID_GRAPH_PATH, {}) if os.path.exists(ID_GRAPH_PATH) else {}
+        data = _load_json_safe(ID_GRAPH_PATH, {})
         base = _empty_graph()
         if isinstance(data, dict):
             for k in base:
@@ -166,7 +178,6 @@ def link_and_resolve_canon(media_id="", imdb_id="", tmdb_id="", trakt_id="", tit
         if ck and ck not in found_canons:
             found_canons.append(ck)
 
-    # Respaldo por puente cacheado imdb <-> tmdb
     bridges = graph["bridges"]
     if info["tmdb"] and not info["imdb"]:
         b = bridges.get(f"tmdb:{info['kind']}:{info['tmdb']}") or bridges.get(f"tmdb:{info['tmdb']}")
@@ -190,7 +201,6 @@ def link_and_resolve_canon(media_id="", imdb_id="", tmdb_id="", trakt_id="", tit
         return "", info
 
     target_canon = found_canons[0] if found_canons else preferred_canon
-    # Si aparece imdb y antes solo había tmdb, promover a imdb fusionando
     if info["imdb"] and target_canon != f"imdb:{info['imdb']}":
         imdb_canon = f"imdb:{info['imdb']}"
         _merge_canon_records(graph, imdb_canon, target_canon)
