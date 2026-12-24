@@ -17,10 +17,26 @@ from .tmdb_meta import (
     extract_imdb_id, extract_tmdb_id, resolve_tmdb_id_from_imdb,
 )
 
+try:
+    from .id_graph import record_bridge as _record_id_bridge
+    _HAS_ID_GRAPH = True
+except Exception:
+    _record_id_bridge = None
+    _HAS_ID_GRAPH = False
+
 _SERIES_META_CACHE_MEM = None
 _SERIES_META_CACHE_LOCK = threading.Lock()
 _STREAMS_CACHE_MEM = None
 _STREAMS_CACHE_LOCK = threading.Lock()
+
+
+def _safe_record_bridge(imdb_id="", tmdb_id="", title="", is_series=False):
+    if not _HAS_ID_GRAPH or not callable(_record_id_bridge):
+        return
+    try:
+        _record_id_bridge(imdb_id=imdb_id, tmdb_id=tmdb_id, title=title, is_series=is_series)
+    except Exception:
+        pass
 
 
 def clean_val(val):
@@ -223,24 +239,32 @@ def bridge_foreign_id_to_pelis(cfg, media_id, meta_type="movie", title=""):
         return clean_id
     parts = clean_id.split(":")
     base_prefix_id, suffix = ":".join(parts[:2]) if len(parts) >= 2 else clean_id, (":" + ":".join(parts[2:]) if len(parts) > 2 else "")
+    is_ser = bool(suffix or meta_type in ("series", "tv", "anime.series"))
     if clean_id.startswith("reborn:") and cfg.get("reborn_manifest_url"):
         try:
             resp, skipped_cd = http_get_with_provider_health(build_meta_url(cfg["reborn_manifest_url"], meta_type or "movie", base_prefix_id), "reborn", 10)
             if not skipped_cd and resp is not None and resp.ok:
-                bridged = extract_pelis_compatible_id((resp.json() or {}).get("meta") or {}, "")
+                meta_obj = (resp.json() or {}).get("meta") or {}
+                bridged = extract_pelis_compatible_id(meta_obj, "")
                 if bridged.startswith(("tt", "tmdb:")):
+                    imdb_v = extract_imdb_id(meta_obj)
+                    tmdb_v = extract_tmdb_id(meta_obj)
+                    if imdb_v and tmdb_v:
+                        _safe_record_bridge(imdb_v, tmdb_v, str(meta_obj.get("name") or title or ""), is_ser)
                     return f"{bridged}{suffix}"
         except Exception:
             pass
     if title:
         try:
+            clean_title = re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip()
             resp = get_http_session().get(
-                f"https://api.themoviedb.org/3/search/{'tv' if (suffix or meta_type in ('series', 'tv', 'anime.series')) else 'movie'}",
-                params={"api_key": TMDB_PUBLIC_API_KEY, "query": re.sub(r"\s*\(\d+x\d+.*\)$", "", title).strip(), "language": "es-ES"},
+                f"https://api.themoviedb.org/3/search/{'tv' if is_ser else 'movie'}",
+                params={"api_key": TMDB_PUBLIC_API_KEY, "query": clean_title, "language": "es-ES"},
                 timeout=10,
             )
             if resp.ok and (resp.json().get("results") or []):
-                return f"tmdb:{resp.json()['results'][0]['id']}{suffix}"
+                tmdb_hit = str(resp.json()["results"][0]["id"])
+                return f"tmdb:{tmdb_hit}{suffix}"
         except Exception:
             pass
     return clean_id
@@ -310,7 +334,12 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     meta_cache = load_series_meta_cache()
     cached_entry = meta_cache.get(cache_key)
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("meta"), dict) and (now_ts - float(cached_entry.get("ts") or 0.0)) < SERIES_META_CACHE_TTL:
-        return cached_entry["meta"]
+        c_meta = cached_entry["meta"]
+        c_tmdb = extract_tmdb_id(c_meta) or (clean_sid.split(":", 1)[1] if clean_sid.startswith("tmdb:") else "")
+        c_imdb = extract_imdb_id(c_meta) or (clean_sid.split(":", 1)[0] if clean_sid.startswith("tt") else "")
+        if c_imdb and c_tmdb:
+            _safe_record_bridge(c_imdb, c_tmdb, str(c_meta.get("name") or series_title or ""), True)
+        return c_meta
     bridged_id = bridge_foreign_id_to_pelis(cfg, clean_sid, "series", series_title)
     candidate_ids = [clean_sid] + ([bridged_id] if bridged_id and bridged_id != clean_sid else [])
     types_to_try = (["series"] if meta_type == "series" else [meta_type, "series"])
@@ -345,6 +374,8 @@ def fetch_series_meta(cfg, series_id, source="pelis", meta_type="series", series
     imdb_id = extract_imdb_id(base_meta) or (bridged_id.split(":", 1)[0] if bridged_id.startswith("tt") else "") or (clean_sid.split(":", 1)[0] if clean_sid.startswith("tt") else "")
     if not tmdb_num and imdb_id:
         tmdb_num = resolve_tmdb_id_from_imdb(imdb_id, True)
+    if imdb_id and tmdb_num:
+        _safe_record_bridge(imdb_id, tmdb_num, str(base_meta.get("name") or series_title or ""), True)
     final_meta = base_meta
     if tmdb_num:
         tmdb_vids = _fetch_tmdb_tv_videos(tmdb_num)
