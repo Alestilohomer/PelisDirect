@@ -1244,6 +1244,8 @@ def list_series_seasons(handle, addon_url, cfg, params):
     tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
     imdb_id = extract_imdb_id(meta) or (series_id.split(":", 1)[0] if series_id.startswith("tt") else "")
     tmdb_full = fetch_tmdb_full_meta(tmdb_id, True, imdb_id, sanitize_plot_text, is_aired_date, parse_int_safe)[0] if (tmdb_id or imdb_id) else {}
+    tmdb_id = tmdb_id or str(tmdb_full.get("tmdb_id") or "").strip()
+    imdb_id = imdb_id or str(tmdb_full.get("imdb_id") or "").strip()
     series_title_es, orig_show_title = str(tmdb_full.get("title_es") or "").strip() or series_title, str(meta.get("name") or series_title).strip()
     poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
     background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
@@ -1337,6 +1339,8 @@ def list_season_episodes(handle, addon_url, cfg, params):
     tmdb_id = extract_tmdb_id(meta) or (series_id.split(":", 1)[1] if series_id.startswith("tmdb:") else "")
     imdb_id = extract_imdb_id(meta) or (series_id.split(":", 1)[0] if series_id.startswith("tt") else "")
     tmdb_full = fetch_tmdb_full_meta(tmdb_id, True, imdb_id, sanitize_plot_text, is_aired_date, parse_int_safe)[0] if (tmdb_id or imdb_id) else {}
+    tmdb_id = tmdb_id or str(tmdb_full.get("tmdb_id") or "").strip()
+    imdb_id = imdb_id or str(tmdb_full.get("imdb_id") or "").strip()
     series_title_es, orig_show_title = str(tmdb_full.get("title_es") or "").strip() or series_title, str(meta.get("name") or series_title).strip()
     poster = str(tmdb_full.get("poster") or poster or meta.get("poster") or "").strip()
     background = str(tmdb_full.get("background") or background or meta.get("background") or "").strip()
