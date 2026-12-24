@@ -557,10 +557,10 @@ def sync_trakt_database(cfg, show_progress=False, notify_result=False):
                 pass
 
 
-def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_full=False):
+def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_full=False, force_reload=False):
     if not get_trakt_access_token(cfg, notify_missing=notify_result):
         return False
-    db, now = load_trakt_db_disk(force_reload=True), time.time()
+    db, now = load_trakt_db_disk(force_reload=force_reload or force_full), time.time()
     has_data = bool(db.get("movie_imdb") or db.get("movie_tmdb") or db.get("show_watched") or db.get("last_check_ts", 0) > 0)
     if force_full or not has_data or (now - float(db.get("last_full_sync_ts") or db.get("last_check_ts") or 0.0)) >= TRAKT_FULL_SYNC_SECONDS:
         return sync_trakt_database(cfg, show_progress=show_progress, notify_result=notify_result)[0]
@@ -576,9 +576,11 @@ def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_f
     return True
 
 
-def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
-    ensure_trakt_db_fresh(cfg, False, False, False)
-    sp = (load_trakt_db_disk().get("shows_progress") or {})
+def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", title="", db_snapshot=None):
+    if not isinstance(db_snapshot, dict):
+        ensure_trakt_db_fresh(cfg, False, False, False)
+        db_snapshot = load_trakt_db_disk()
+    sp = (db_snapshot or {}).get("shows_progress") or {}
     for k in _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title):
         if isinstance(sp.get(k), dict):
             rec = sp[k]
@@ -591,15 +593,16 @@ def _get_trakt_show_progress_detail(cfg, media_id="", imdb_id="", tmdb_id="", ti
     return {"completed": 0, "aired": 0, "seasons_watched": {}, "episodes": set()}
 
 
-def get_trakt_watched_sets(cfg):
-    ensure_trakt_db_fresh(cfg, False, False, False)
-    db = load_trakt_db_disk()
+def get_trakt_watched_sets(cfg, db_snapshot=None):
+    if not isinstance(db_snapshot, dict):
+        ensure_trakt_db_fresh(cfg, False, False, False)
+        db_snapshot = load_trakt_db_disk()
     return {
-        "movie_imdb": set(db.get("movie_imdb") or []),
-        "movie_tmdb": set(db.get("movie_tmdb") or []),
-        "show_watched": db.get("show_watched") or {},
-        "season_watched": db.get("season_watched") or {},
-        "episodes": set(db.get("episodes") or []),
+        "movie_imdb": set(db_snapshot.get("movie_imdb") or []),
+        "movie_tmdb": set(db_snapshot.get("movie_tmdb") or []),
+        "show_watched": db_snapshot.get("show_watched") or {},
+        "season_watched": db_snapshot.get("season_watched") or {},
+        "episodes": set(db_snapshot.get("episodes") or []),
     }
 
 
@@ -615,31 +618,31 @@ def _count_episodes_from_sets_for_show(episodes_set, keys, season=0):
     return len(matched_eps)
 
 
-def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title=""):
-    watched = get_trakt_watched_sets(cfg)
+def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", db_snapshot=None):
+    watched = get_trakt_watched_sets(cfg, db_snapshot=db_snapshot)
     keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
     best_w = max([int(watched["show_watched"].get(k) or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, 0)])
     if best_w > 0:
         return best_w
-    detail = _get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title)
+    detail = _get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title, db_snapshot=db_snapshot)
     return max(int(detail.get("completed") or 0), len(detail.get("episodes") or set()))
 
 
-def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", season=0):
+def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", season=0, db_snapshot=None):
     s_num = int(season or 0)
     if s_num <= 0:
         return 0
-    watched = get_trakt_watched_sets(cfg)
+    watched = get_trakt_watched_sets(cfg, db_snapshot=db_snapshot)
     keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
     best_cnt = max([int(watched["season_watched"].get(f"{k}:{s_num}") or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, s_num)])
     if best_cnt > 0:
         return best_cnt
-    detail = _get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title)
+    detail = _get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title, db_snapshot=db_snapshot)
     return max(int((detail.get("seasons_watched") or {}).get(s_num) or 0), sum(1 for ep_k in (detail.get("episodes") or set()) if str(ep_k).startswith(f"{s_num}:")))
 
 
-def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="", is_series=False, season=0, episode=0, total_episodes=0):
-    watched = get_trakt_watched_sets(cfg)
+def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="", is_series=False, season=0, episode=0, total_episodes=0, db_snapshot=None):
+    watched = get_trakt_watched_sets(cfg, db_snapshot=db_snapshot)
     clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
     clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
     if clean_mid.startswith("tt"):
@@ -651,12 +654,14 @@ def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="",
     s_num, e_num = int(season or 0), int(episode or 0)
     keys = _build_show_lookup_keys(media_id, imdb_id, tmdb_id, title)
     if s_num > 0 and e_num > 0:
-        return any(f"{k}:{s_num}:{e_num}" in watched["episodes"] for k in keys) or (f"{s_num}:{e_num}" in (_get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title).get("episodes") or set()))
+        return any(f"{k}:{s_num}:{e_num}" in watched["episodes"] for k in keys) or (f"{s_num}:{e_num}" in (_get_trakt_show_progress_detail(cfg, media_id, imdb_id, tmdb_id, title, db_snapshot=db_snapshot).get("episodes") or set()))
     tot = int(total_episodes or 0)
-    return (get_season_watched_count(cfg, media_id, imdb_id, tmdb_id, title, s_num) >= tot > 0) if s_num > 0 else (get_show_watched_count(cfg, media_id, imdb_id, tmdb_id, title) >= tot > 0)
+    return (get_season_watched_count(cfg, media_id, imdb_id, tmdb_id, title, s_num, db_snapshot=db_snapshot) >= tot > 0) if s_num > 0 else (get_show_watched_count(cfg, media_id, imdb_id, tmdb_id, title, db_snapshot=db_snapshot) >= tot > 0)
 
 
-def get_trakt_playback_map(cfg):
+def get_trakt_playback_map(cfg, db_snapshot=None):
+    if isinstance(db_snapshot, dict):
+        return (db_snapshot.get("playback") or {})
     ensure_trakt_db_fresh(cfg, False, False, False)
     return (load_trakt_db_disk().get("playback") or {})
 
@@ -672,8 +677,8 @@ def has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id=""):
     return bool(prefixes) and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items())
 
 
-def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, duration_sec=0):
-    pb_map = get_trakt_playback_map(cfg)
+def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, duration_sec=0, db_snapshot=None):
+    pb_map = get_trakt_playback_map(cfg, db_snapshot=db_snapshot)
     clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
     clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
     if clean_mid.startswith("tt"):
