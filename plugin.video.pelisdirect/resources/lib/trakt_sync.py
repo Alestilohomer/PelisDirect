@@ -196,16 +196,29 @@ def _empty_trakt_db():
     }
 
 
+def _extract_alias_ids(media_id="", imdb_id="", tmdb_id=""):
+    clean_mid = _clean_val(media_id)
+    clean_imdb = _clean_val(imdb_id)
+    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    clean_trakt = ""
+    parts = clean_mid.split(":") if clean_mid else []
+    if parts:
+        if parts[0] == "tmdb" and len(parts) >= 2:
+            clean_tmdb = clean_tmdb or re.sub(r"\D", "", parts[1])
+        elif parts[0] == "trakt" and len(parts) >= 2:
+            clean_trakt = re.sub(r"\D", "", parts[1])
+        elif parts[0].startswith("tt"):
+            clean_imdb = clean_imdb or parts[0]
+    if clean_imdb.startswith("tt"):
+        clean_imdb = clean_imdb.split(":", 1)[0]
+    else:
+        clean_imdb = ""
+    return clean_imdb, clean_tmdb, clean_trakt
+
+
 def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
     keys = []
-    clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
-    clean_tmdb, clean_trakt = re.sub(r"\D", "", str(tmdb_id or "")), ""
-    if clean_mid.startswith("tt"):
-        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
-    elif clean_mid.startswith("tmdb:"):
-        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
-    elif clean_mid.startswith("trakt:"):
-        clean_trakt = re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+    clean_imdb, clean_tmdb, clean_trakt = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     if clean_imdb:
         keys.append(clean_imdb)
     if clean_tmdb:
@@ -215,7 +228,11 @@ def _build_show_lookup_keys(media_id="", imdb_id="", tmdb_id="", title=""):
     t_key = _normalize_title_key(title)
     if t_key:
         keys.append(f"title:{t_key}")
-    return keys
+    dedup = []
+    for k in keys:
+        if k not in dedup:
+            dedup.append(k)
+    return dedup
 
 
 def load_trakt_db_disk(force_reload=False):
@@ -342,6 +359,59 @@ def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, e
     return merged_pb
 
 
+def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set):
+    pb_map = {}
+    for entry in (pb_data or []):
+        if not isinstance(entry, dict):
+            continue
+        pct, pb_id = float(entry.get("progress") or 0.0), entry.get("id")
+        if pct <= 0.0 or pct >= 90.0:
+            continue
+        if str(entry.get("type") or "movie").strip().lower() == "episode":
+            ids = ((entry.get("show") or {}).get("ids") or {})
+            ep = entry.get("episode") or {}
+            s_num, e_num = int(ep.get("season") or 0), int(ep.get("number") or 0)
+            if s_num > 0 and e_num > 0:
+                imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+                if any(ck in episodes_set for ck in (([f"{imdb}:{s_num}:{e_num}"] if imdb else []) + ([f"tmdb:{tmdb}:{s_num}:{e_num}"] if tmdb else []))):
+                    continue
+                rec = {"progress": pct, "playback_id": pb_id}
+                if imdb:
+                    pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
+                if tmdb:
+                    pb_map[f"tmdb:{tmdb}:{s_num}:{e_num}"] = rec
+        else:
+            ids = ((entry.get("movie") or {}).get("ids") or {})
+            imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
+            if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
+                continue
+            rec = {"progress": pct, "playback_id": pb_id}
+            if imdb:
+                pb_map[imdb] = rec
+            if tmdb:
+                pb_map[f"tmdb:{tmdb}"] = rec
+    return pb_map
+
+
+def refresh_trakt_playback_only(cfg):
+    if not get_trakt_access_token(cfg, notify_missing=False):
+        return False
+    pb_data = trakt_fetch_paginated("/sync/playback", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=6.0, cache_ttl=0.0)
+    if not isinstance(pb_data, list):
+        return False
+    db = load_trakt_db_disk(force_reload=True)
+    movie_imdb = set(db.get("movie_imdb") or [])
+    movie_tmdb = set(db.get("movie_tmdb") or [])
+    episodes_set = set(db.get("episodes") or [])
+    pb_map = _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set)
+    db["playback"] = pb_map
+    db["last_check_ts"] = time.time()
+    save_trakt_db_disk(db)
+    with _TRAKT_PAGE_CACHE_LOCK:
+        _TRAKT_PAGE_CACHE.clear()
+    return True
+
+
 def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
     t_start = time.time()
     prev_db = load_trakt_db_disk(force_reload=True)
@@ -429,39 +499,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 except Exception:
                     pass
 
-    pb_map, skipped_watched_pb = {}, 0
-    for entry in (pb_data or []):
-        if not isinstance(entry, dict):
-            continue
-        pct, pb_id = float(entry.get("progress") or 0.0), entry.get("id")
-        if pct <= 0.0 or pct >= 90.0:
-            continue
-        if str(entry.get("type") or "movie").strip().lower() == "episode":
-            ids = ((entry.get("show") or {}).get("ids") or {})
-            ep = entry.get("episode") or {}
-            s_num, e_num = int(ep.get("season") or 0), int(ep.get("number") or 0)
-            if s_num > 0 and e_num > 0:
-                imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
-                if any(ck in episodes_set for ck in (([f"{imdb}:{s_num}:{e_num}"] if imdb else []) + ([f"tmdb:{tmdb}:{s_num}:{e_num}"] if tmdb else []))):
-                    skipped_watched_pb += 1
-                    continue
-                rec = {"progress": pct, "playback_id": pb_id}
-                if imdb:
-                    pb_map[f"{imdb}:{s_num}:{e_num}"] = rec
-                if tmdb:
-                    pb_map[f"tmdb:{tmdb}:{s_num}:{e_num}"] = rec
-        else:
-            ids = ((entry.get("movie") or {}).get("ids") or {})
-            imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
-            if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
-                skipped_watched_pb += 1
-                continue
-            rec = {"progress": pct, "playback_id": pb_id}
-            if imdb:
-                pb_map[imdb] = rec
-            if tmdb:
-                pb_map[f"tmdb:{tmdb}"] = rec
-
+    pb_map = _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set)
     pb_map = _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, episodes_set, prev_playback)
     movies_cnt, shows_cnt, now_ts = len(movies_data or []), len(shows_data or []), time.time()
     diag(f"sync_trakt_database completado en {int((now_ts - t_start) * 1000)} ms")
@@ -603,12 +641,7 @@ def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="",
 
 def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="", is_series=False, season=0, episode=0, total_episodes=0):
     watched = get_trakt_watched_sets(cfg)
-    clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    if clean_mid.startswith("tt"):
-        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
-    elif clean_mid.startswith("tmdb:"):
-        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+    clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     if not is_series:
         return bool((clean_imdb and clean_imdb in watched["movie_imdb"]) or (clean_tmdb and clean_tmdb in watched["movie_tmdb"]))
     s_num, e_num = int(season or 0), int(episode or 0)
@@ -625,24 +658,14 @@ def get_trakt_playback_map(cfg):
 
 
 def has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id=""):
-    clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    if clean_mid.startswith("tt"):
-        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
-    elif clean_mid.startswith("tmdb:"):
-        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+    clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     prefixes = ([f"{clean_imdb}:"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:"] if clean_tmdb else [])
     return bool(prefixes) and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items())
 
 
 def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, duration_sec=0):
     pb_map = get_trakt_playback_map(cfg)
-    clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    if clean_mid.startswith("tt"):
-        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
-    elif clean_mid.startswith("tmdb:"):
-        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+    clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     keys = (([f"{clean_imdb}:{int(season)}:{int(episode)}"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:{int(season)}:{int(episode)}"] if clean_tmdb else [])) if (is_series and int(season or 0) > 0 and int(episode or 0) > 0) else (([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else []))
     stale_keys, matched = [], None
     for k in keys:
@@ -749,12 +772,7 @@ def send_trakt_scrobble_action(action_name, cfg, progress_pct=1.0, media_id="", 
 def clear_trakt_playback_if_present(cfg, media_id="", imdb_id="", tmdb_id="", is_series=False, season=0, episode=0, delete_remote=False, title=""):
     db = load_trakt_db_disk(force_reload=True)
     pb = dict(db.get("playback") or {})
-    clean_mid, clean_imdb = _clean_val(media_id), _clean_val(imdb_id)
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
-    if clean_mid.startswith("tt"):
-        clean_imdb = clean_imdb or clean_mid.split(":", 1)[0]
-    elif clean_mid.startswith("tmdb:"):
-        clean_tmdb = clean_tmdb or re.sub(r"\D", "", clean_mid.split(":", 1)[1].split(":", 1)[0])
+    clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     s_num, e_num = _parse_int_safe(season, 0), _parse_int_safe(episode, 0)
     candidate_keys = (([f"{clean_imdb}:{s_num}:{e_num}"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:{s_num}:{e_num}"] if clean_tmdb else [])) if (is_series and s_num > 0 and e_num > 0) else (([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else []))
     pb_ids_to_delete = {str(pb.pop(ck)["playback_id"]).strip() for ck in candidate_keys if isinstance(pb.get(ck), dict) and pb[ck].get("playback_id") not in (None, "")}
@@ -786,8 +804,8 @@ def reset_trakt_progress_state(cfg, media_id="", media_type="movie", title="", s
             notify(ADDON_NAME, "Sin ID válido para restablecer progreso", xbmcgui.NOTIFICATION_WARNING)
         return False
     clear_trakt_playback_if_present(cfg, media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), bool(info.get("is_series")), info.get("season") or season, info.get("episode") or episode, True, clean_title or title)
-    with _TRAKT_PAGE_CACHE_LOCK:
-        _TRAKT_PAGE_CACHE.clear()
+    invalidate_trakt_db_mem()
+    trigger_kodi_widgets_refresh(delay_ms=400, allow_container_refresh=True)
     if not silent:
         notify(ADDON_NAME, f"Progreso restablecido: {clean_title or title or media_id}", xbmcgui.NOTIFICATION_INFO)
     return True
@@ -863,6 +881,8 @@ def _update_local_db_after_watched(mark_watched, media_id="", media_type="movie"
                 tot_show_eps = _count_episodes_from_sets_for_show(eps_set, [k], 0)
                 if tot_show_eps > 0:
                     sw[k] = max(int(sw.get(k) or 0), tot_show_eps)
+                else:
+                    sw.pop(k, None)
         elif s_num > 0:
             ep_nums = sorted((aired_by_season or {}).get(s_num) or set())
             for k in keys:
@@ -917,8 +937,8 @@ def send_trakt_watched_state(cfg, mark_watched=True, media_id="", media_type="mo
                 db_ref = load_trakt_db_disk(force_reload=True)
                 _apply_single_show_progress_to_db(db_ref, _build_show_lookup_keys(media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""), clean_title or title), p_res)
                 save_trakt_db_disk(db_ref)
-    with _TRAKT_PAGE_CACHE_LOCK:
-        _TRAKT_PAGE_CACHE.clear()
+    invalidate_trakt_db_mem()
+    trigger_kodi_widgets_refresh(delay_ms=400, allow_container_refresh=True)
     if res is not None or not mark_watched:
         if not silent:
             s_num, e_num = _parse_int_safe(season, 0), _parse_int_safe(episode, 0)
@@ -1047,5 +1067,9 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
                 trigger_kodi_widgets_refresh(delay_ms=1100, allow_container_refresh=False)
         elif start_sent:
             send_trakt_scrobble_action("stop", cfg, min(89.9, max(0.0, final_ratio) * 100.0), media_id, media_type, clean_show_title, season, episode, False)
+            xbmc.sleep(1200)
+            if refresh_trakt_playback_only(cfg):
+                invalidate_trakt_db_mem()
+                trigger_kodi_widgets_refresh(delay_ms=600, allow_container_refresh=False)
 
     threading.Thread(target=_worker, daemon=True).start()
