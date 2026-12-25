@@ -164,6 +164,11 @@ def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
     return "", "", ""
 
 
+def _is_svg_logo_path(file_path):
+    clean_fp = str(file_path or "").strip().lower().split("?", 1)[0]
+    return clean_fp.endswith(".svg")
+
+
 def _pick_best_clearlogo_path(logos):
     if not isinstance(logos, list) or not logos:
         return ""
@@ -179,27 +184,28 @@ def _pick_best_clearlogo_path(logos):
         vote = float(lg.get("vote_average") or 0.0) if str(lg.get("vote_average") or "").strip() else 0.0
         aspect = float(lg.get("aspect_ratio") or 0.0) if str(lg.get("aspect_ratio") or "").strip() else 0.0
         aspect_ok = 1 if 1.5 <= aspect <= 5.0 else 0
-        valid.append((fp, lang, country, vote, aspect_ok))
+        is_raster = 0 if _is_svg_logo_path(fp) else 1
+        valid.append((fp, lang, country, vote, aspect_ok, is_raster))
     if not valid:
         return ""
 
+    def _rank_bucket(bucket):
+        bucket.sort(key=lambda x: (x[5], x[4], x[3]), reverse=True)
+        return bucket[0][0]
+
     es_spain = [x for x in valid if x[1] in ("es", "es-es") and x[2] == "ES"]
     if es_spain:
-        es_spain.sort(key=lambda x: (x[4], x[3]), reverse=True)
-        return es_spain[0][0]
+        return _rank_bucket(es_spain)
 
     es_other = [x for x in valid if x[1] in ("es", "es-es", "es-419", "es-mx")]
     if es_other:
-        es_other.sort(key=lambda x: (x[4], x[3]), reverse=True)
-        return es_other[0][0]
+        return _rank_bucket(es_other)
 
     en_logos = [x for x in valid if x[1] in ("en", "en-us", "en-gb")]
     if en_logos:
-        en_logos.sort(key=lambda x: (x[4], x[3]), reverse=True)
-        return en_logos[0][0]
+        return _rank_bucket(en_logos)
 
-    valid.sort(key=lambda x: (x[4], x[3]), reverse=True)
-    return valid[0][0]
+    return _rank_bucket(valid)
 
 
 def _entry_is_v2_fresh(entry, now_ts):
