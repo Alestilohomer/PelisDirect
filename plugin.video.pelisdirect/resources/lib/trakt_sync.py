@@ -23,7 +23,8 @@ try:
     from .id_graph import (
         enqueue_pending_trakt_op, get_bridged_imdb_for_tmdb,
         get_pending_trakt_ops, invalidate_graph_mem, link_and_resolve_canon,
-        record_bridge, set_pending_trakt_ops,
+        load_graph, normalize_title_key, record_bridge, save_graph,
+        set_pending_trakt_ops,
     )
     _HAS_ID_GRAPH = True
 except Exception:
@@ -251,7 +252,7 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
         if info.get("tmdb") and f"tmdb:{info['tmdb']}" not in keys:
             keys.append(f"tmdb:{info['tmdb']}")
         if canon:
-            graph = __import__("resources.lib.id_graph", fromlist=["load_graph"]).load_graph()
+            graph = load_graph()
             for al, ck in (graph.get("alias_to_canon") or {}).items():
                 if ck == canon:
                     if al.startswith("imdb:"):
@@ -527,7 +528,7 @@ def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, e
     return merged_pb
 
 
-def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set):
+def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set, bridges_batch=None):
     pb_map = {}
     for entry in (pb_data or []):
         if not isinstance(entry, dict):
@@ -541,8 +542,11 @@ def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_se
             s_num, e_num = int(ep.get("season") or 0), int(ep.get("number") or 0)
             if s_num > 0 and e_num > 0:
                 imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
-                if _HAS_ID_GRAPH and imdb and tmdb:
-                    record_bridge(imdb, tmdb, str((entry.get("show") or {}).get("title") or ""), True)
+                if imdb and tmdb:
+                    if isinstance(bridges_batch, list):
+                        bridges_batch.append((imdb, tmdb, str((entry.get("show") or {}).get("title") or ""), True))
+                    elif _HAS_ID_GRAPH:
+                        record_bridge(imdb, tmdb, str((entry.get("show") or {}).get("title") or ""), True)
                 if any(ck in episodes_set for ck in (([f"{imdb}:{s_num}:{e_num}"] if imdb else []) + ([f"tmdb:{tmdb}:{s_num}:{e_num}"] if tmdb else []))):
                     continue
                 rec = {"progress": pct, "playback_id": pb_id}
@@ -553,8 +557,11 @@ def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_se
         else:
             ids = ((entry.get("movie") or {}).get("ids") or {})
             imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
-            if _HAS_ID_GRAPH and imdb and tmdb:
-                record_bridge(imdb, tmdb, str((entry.get("movie") or {}).get("title") or ""), False)
+            if imdb and tmdb:
+                if isinstance(bridges_batch, list):
+                    bridges_batch.append((imdb, tmdb, str((entry.get("movie") or {}).get("title") or ""), False))
+                elif _HAS_ID_GRAPH:
+                    record_bridge(imdb, tmdb, str((entry.get("movie") or {}).get("title") or ""), False)
             if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
                 continue
             rec = {"progress": pct, "playback_id": pb_id}
@@ -607,6 +614,7 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         progress.update(55, "Consultando progresos de reproducción...")
     pb_data = trakt_fetch_paginated("/sync/playback", cfg, limit=TRAKT_PAGE_LIMIT, timeout_sec=6.0)
 
+    bridges_batch = []
     movie_imdb, movie_tmdb = set(), set()
     for entry in (movies_data or []):
         if isinstance(entry, dict):
@@ -617,8 +625,8 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 movie_imdb.add(imdb)
             if tmdb:
                 movie_tmdb.add(tmdb)
-            if _HAS_ID_GRAPH and imdb and tmdb:
-                record_bridge(imdb, tmdb, str(mv.get("title") or ""), False)
+            if imdb and tmdb:
+                bridges_batch.append((imdb, tmdb, str(mv.get("title") or ""), False))
 
     show_watched, season_watched, episodes_set, show_lookup_targets = {}, {}, set(), []
     for entry in (shows_data or []):
@@ -628,8 +636,8 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
         ids = sh.get("ids") or {}
         imdb, tmdb = str(ids.get("imdb") or "").strip(), re.sub(r"\D", "", str(ids.get("tmdb") or ""))
         trakt_id, sh_title = str(ids.get("trakt") or "").strip(), str(sh.get("title") or "").strip()
-        if _HAS_ID_GRAPH and imdb and tmdb:
-            record_bridge(imdb, tmdb, sh_title, True)
+        if imdb and tmdb:
+            bridges_batch.append((imdb, tmdb, sh_title, True))
         base_keys = _build_show_lookup_keys(imdb, tmdb, f"trakt:{trakt_id}" if trakt_id else "", sh_title)
         total_watched_regular = 0
         for s in (entry.get("seasons") if isinstance(entry.get("seasons"), list) else []):
@@ -679,8 +687,75 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
                 except Exception:
                     pass
 
-    pb_map = _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set)
+    pb_map = _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set, bridges_batch=bridges_batch)
     pb_map = _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, episodes_set, prev_playback)
+
+    # Propaga equivalencias imdb/tmdb/title dentro de trakt_db.json para evitar claves huérfanas como title:badmonkey
+    if _HAS_ID_GRAPH:
+        try:
+            graph = load_graph()
+            now_b = time.time()
+            canon_groups = {}
+
+            for imdb_b, tmdb_b, title_b, is_ser_b in bridges_batch:
+                canon, _ = link_and_resolve_canon(imdb_id=imdb_b, tmdb_id=tmdb_b, title=title_b, is_series=is_ser_b, persist=False)
+                kind_b = "tv" if is_ser_b else "movie"
+                graph["bridges"][f"imdb:{imdb_b}"] = {"imdb": imdb_b, "tmdb": tmdb_b, "title": title_b, "ts": now_b}
+                graph["bridges"][f"tmdb:{kind_b}:{tmdb_b}"] = {"imdb": imdb_b, "tmdb": tmdb_b, "title": title_b, "ts": now_b}
+                if not is_ser_b:
+                    continue
+                grp = canon_groups.setdefault(canon or f"imdb:{imdb_b}", set())
+                if imdb_b:
+                    grp.add(imdb_b)
+                if tmdb_b:
+                    grp.add(f"tmdb:{tmdb_b}")
+                tk = normalize_title_key(title_b)
+                if tk:
+                    grp.add(f"title:{tk}")
+
+            c_info_map = graph.get("canon_info") or {}
+            for ck, info in c_info_map.items():
+                if not isinstance(info, dict) or info.get("media_type") != "series":
+                    continue
+                grp = canon_groups.setdefault(ck, set())
+                if info.get("imdb"):
+                    grp.add(str(info["imdb"]).strip())
+                if info.get("tmdb"):
+                    grp.add(f"tmdb:{str(info['tmdb']).strip()}")
+                tk = normalize_title_key(info.get("title") or "")
+                if tk:
+                    grp.add(f"title:{tk}")
+
+            for grp in canon_groups.values():
+                present = [k for k in grp if (k in show_watched) or (k in shows_progress)]
+                if not present:
+                    continue
+                best_sw = max([int(show_watched.get(k) or 0) for k in present] + [0])
+                best_sp = next((shows_progress[k] for k in present if isinstance(shows_progress.get(k), dict)), None)
+                for k in grp:
+                    if best_sw > 0:
+                        show_watched[k] = max(int(show_watched.get(k) or 0), best_sw)
+                    if isinstance(best_sp, dict) and k not in shows_progress:
+                        shows_progress[k] = best_sp
+
+                eps_list = list(episodes_set)
+                for src_k in list(grp):
+                    prefix = f"{src_k}:"
+                    for ek in eps_list:
+                        if ek.startswith(prefix):
+                            suffix = ek[len(prefix):]
+                            for dst_k in grp:
+                                episodes_set.add(f"{dst_k}:{suffix}")
+                    for sw_k, sw_v in list(season_watched.items()):
+                        if sw_k.startswith(prefix):
+                            suffix = sw_k[len(prefix):]
+                            for dst_k in grp:
+                                season_watched[f"{dst_k}:{suffix}"] = max(int(season_watched.get(f"{dst_k}:{suffix}") or 0), int(sw_v or 0))
+
+            save_graph(graph)
+        except Exception:
+            pass
+
     movies_cnt, shows_cnt, now_ts = len(movies_data or []), len(shows_data or []), time.time()
     diag(f"sync_trakt_database completado en {int((now_ts - t_start) * 1000)} ms")
     save_trakt_db_disk({
