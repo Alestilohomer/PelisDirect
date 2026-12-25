@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="repository.pelisdirect" name="PelisDirect Repository" version="1.0.1" provider-name="PelisDirect">
+<addon id="repository.pelisdirect" name="PelisDirect Repository" version="1.0.2" provider-name="PelisDirect">
     <extension point="xbmc.addon.repository" name="PelisDirect Repository">
         <dir>
             <info compressed="false">https://raw.githubusercontent.com/Alestilohomer/PelisDirect/main/repo/addons.xml</info>
@@ -10,5 +10,10 @@
     <extension point="xbmc.addon.metadata">
         <summary lang="es_ES">Repositorio oficial de PelisDirect</summary>
         <platform>all</platform>
+        <assets>
+            <icon>icon.png</icon>
+            <fanart>fanart.jpg</fanart>
+            <clearlogo>clearlogo.png</clearlogo>
+        </assets>
     </extension>
 </addon>
