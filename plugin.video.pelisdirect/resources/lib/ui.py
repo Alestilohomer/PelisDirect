@@ -19,9 +19,10 @@ from .providers import (
 from .storage import (
     ADDON_NAME, ARTWORK_CACHE_TTL, KODI_LOG_PATH, PAGE_SIZE,
     REBORN_ROOT_IDS, REBORN_SEARCH_IDS, TIMEOUT, TRAKT_PAGE_LIMIT,
-    build_plugin_url, close_handle, diag, extra_catalog_source_key,
-    http_get_with_provider_health, log, normalize_extra_catalog_urls,
-    notify, save_config, trigger_kodi_widgets_refresh,
+    TMDB_PUBLIC_API_KEY, build_plugin_url, close_handle, diag,
+    extra_catalog_source_key, get_http_session, http_get_with_provider_health,
+    log, normalize_extra_catalog_urls, notify, save_config,
+    trigger_kodi_widgets_refresh,
 )
 from .tmdb_meta import (
     enrich_metas_with_tmdb, extract_imdb_id, extract_tmdb_id,
@@ -81,8 +82,29 @@ __all__ = [
 
 _LIST_CACHE = {}
 _LIST_CACHE_LOCK = threading.Lock()
-LIST_CACHE_TTL = 300.0
+LIST_CACHE_TTL = 600.0
 SEARCH_GENRE_PAGE_SIZE = 25
+
+_TMDB_GENRE_IDS = {
+    "acción": 28, "accion": 28, "action": 28,
+    "aventura": 12, "adventure": 12,
+    "animación": 16, "animacion": 16, "animation": 16,
+    "comedia": 35, "comedy": 35,
+    "crimen": 80, "crime": 80,
+    "documental": 99, "documentary": 99,
+    "drama": 18,
+    "familia": 10751, "family": 10751,
+    "fantasía": 14, "fantasia": 14, "fantasy": 14,
+    "historia": 36, "history": 36,
+    "terror": 27, "horror": 27,
+    "música": 10402, "musica": 10402, "music": 10402,
+    "misterio": 9648, "mystery": 9648,
+    "romance": 10749,
+    "ciencia ficción": 878, "ciencia ficcion": 878, "science fiction": 878, "sci-fi": 878,
+    "suspense": 53, "thriller": 53,
+    "bélica": 10752, "belica": 10752, "war": 10752,
+    "western": 37,
+}
 
 
 def _get_cached_list(key, ttl=LIST_CACHE_TTL):
@@ -125,21 +147,15 @@ def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""
 
 
 def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_base_id, season, title, poster, background, clearlogo):
+    # En navegación normal desde el add-on, Kodi ya mantiene la pila al cancelar.
+    # Solo actualizamos si estamos fuera de seasons/episodes (por ejemplo, desde un widget).
     if not series_id or parse_int_safe(season, 0) <= 0:
         return
     if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
         return
-    seasons_url = build_plugin_url(addon_url, {
-        "action": "seasons",
-        "source": source or "pelis",
-        "meta_type": meta_type or "series",
-        "series_id": series_id,
-        "pelis_base_id": pelis_base_id or "",
-        "title": title or "Serie",
-        "poster": poster or "",
-        "background": background or "",
-        "clearlogo": clearlogo or "",
-    })
+    cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
+    if "action=episodes" in cur_folder or "action=seasons" in cur_folder:
+        return
     episodes_url = build_plugin_url(addon_url, {
         "action": "episodes",
         "source": source or "pelis",
@@ -153,9 +169,7 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
         "clearlogo": clearlogo or "",
     })
     try:
-        xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
-        xbmc.sleep(150)
-        xbmc.executebuiltin(f"Container.Update({episodes_url},replace)")
+        xbmc.executebuiltin(f"Container.Update({episodes_url})")
     except Exception:
         pass
 
@@ -666,15 +680,13 @@ def list_genre_folder(handle, addon_url, cfg, params):
                 for g in g_opts:
                     genres_set.add(g)
     if not genres_set:
-        notify(ADDON_NAME, "No hay géneros disponibles en los catálogos", xbmcgui.NOTIFICATION_INFO)
-        close_handle(handle, succeeded=False)
-        return
+        genres_set = {"Acción", "Animación", "Aventura", "Bélica", "Ciencia ficción", "Comedia", "Crimen", "Drama", "Familia", "Fantasía", "Misterio", "Romance", "Suspense", "Terror"}
     logo = str(fetch_manifest(cfg.get("reborn_manifest_url"), "reborn")[0].get("logo") or fetch_manifest(cfg.get("manifest_url"), "pelis")[0].get("logo") or "").strip()
     for g_name in sorted(genres_set, key=lambda x: x.lower()):
         li = xbmcgui.ListItem(label=g_name)
         if logo:
             li.setArt({"icon": logo, "thumb": logo, "fanart": logo})
-        xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "catalog", "source": "all", "type": section, "id": "genre_all", "genre": g_name, "sort_recent": "1"}), li, isFolder=True)
+        xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "catalog", "source": "tmdb_genre", "type": section, "id": "genre_all", "genre": g_name, "sort_recent": "1"}), li, isFolder=True)
     xbmcplugin.setContent(handle, "files")
     close_handle(handle, succeeded=True, cache_to_disc=True)
 
@@ -851,6 +863,124 @@ def _has_unwatched_aired_season(prog_rec, tmdb_info):
     return False
 
 
+def _tmdb_discover_page(section, genre_val, tmdb_page):
+    if not TMDB_PUBLIC_API_KEY:
+        return []
+    is_series = section == "series"
+    endpoint = "tv" if is_series else "movie"
+    genre_id = _TMDB_GENRE_IDS.get(str(genre_val or "").strip().lower())
+    params = {
+        "api_key": TMDB_PUBLIC_API_KEY,
+        "language": "es-ES",
+        "sort_by": "primary_release_date.desc" if not is_series else "first_air_date.desc",
+        "page": int(tmdb_page),
+    }
+    if genre_id:
+        params["with_genres"] = str(genre_id)
+    try:
+        resp = get_http_session().get(f"https://api.themoviedb.org/3/discover/{endpoint}", params=params, timeout=6.0)
+        if not resp.ok:
+            return []
+        results = (resp.json() or {}).get("results") or []
+        out = []
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            tid = str(r.get("id") or "").strip()
+            if not tid:
+                continue
+            title = str((r.get("name") if is_series else r.get("title")) or r.get("title") or r.get("name") or "").strip()
+            date_str = str((r.get("first_air_date") if is_series else r.get("release_date")) or "").strip()
+            yr = date_str[:4]
+            poster = f"https://image.tmdb.org/t/p/w500{r['poster_path']}" if r.get("poster_path") else ""
+            bg = f"https://image.tmdb.org/t/p/w1280{r['backdrop_path']}" if r.get("backdrop_path") else ""
+            out.append({
+                "id": f"tmdb:{tid}",
+                "tmdb_id": tid,
+                "type": "series" if is_series else "movie",
+                "name": title,
+                "orig_title": str((r.get("original_name") if is_series else r.get("original_title")) or title).strip(),
+                "year": yr,
+                "releaseInfo": yr,
+                "released": date_str,
+                "poster": poster,
+                "background": bg,
+                "description": sanitize_plot_text(r.get("overview") or ""),
+                "overview": sanitize_plot_text(r.get("overview") or ""),
+                "rating": round(float(r.get("vote_average") or 0.0), 1),
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _tmdb_search_page(section, query, tmdb_page):
+    if not TMDB_PUBLIC_API_KEY or not query:
+        return []
+    is_series = section == "series"
+    endpoint = "tv" if is_series else "movie"
+    params = {
+        "api_key": TMDB_PUBLIC_API_KEY,
+        "language": "es-ES",
+        "query": query,
+        "page": int(tmdb_page),
+    }
+    try:
+        resp = get_http_session().get(f"https://api.themoviedb.org/3/search/{endpoint}", params=params, timeout=6.0)
+        if not resp.ok:
+            return []
+        results = (resp.json() or {}).get("results") or []
+        out = []
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            tid = str(r.get("id") or "").strip()
+            if not tid:
+                continue
+            title = str((r.get("name") if is_series else r.get("title")) or r.get("title") or r.get("name") or "").strip()
+            date_str = str((r.get("first_air_date") if is_series else r.get("release_date")) or "").strip()
+            yr = date_str[:4]
+            poster = f"https://image.tmdb.org/t/p/w500{r['poster_path']}" if r.get("poster_path") else ""
+            bg = f"https://image.tmdb.org/t/p/w1280{r['backdrop_path']}" if r.get("backdrop_path") else ""
+            out.append({
+                "id": f"tmdb:{tid}",
+                "tmdb_id": tid,
+                "type": "series" if is_series else "movie",
+                "name": title,
+                "orig_title": str((r.get("original_name") if is_series else r.get("original_title")) or title).strip(),
+                "year": yr,
+                "releaseInfo": yr,
+                "released": date_str,
+                "poster": poster,
+                "background": bg,
+                "description": sanitize_plot_text(r.get("overview") or ""),
+                "overview": sanitize_plot_text(r.get("overview") or ""),
+                "rating": round(float(r.get("vote_average") or 0.0), 1),
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _fetch_tmdb_genre_slice(section, genre_val, offset, limit=SEARCH_GENRE_PAGE_SIZE, force_refresh=False):
+    cache_key = ("tmdb_genre_pool", section, genre_val.lower())
+    pool = None if force_refresh else _get_cached_list(cache_key)
+    if not isinstance(pool, list):
+        pool = []
+    target_len = offset + limit + 1
+    tmdb_page = (len(pool) // 20) + 1
+    max_pages = tmdb_page + 2
+    while len(pool) < target_len and tmdb_page <= max_pages:
+        batch = _tmdb_discover_page(section, genre_val, tmdb_page)
+        if not batch:
+            break
+        pool = _dedupe_metas(pool + batch)
+        tmdb_page += 1
+    _set_cached_list(cache_key, pool)
+    has_more = (offset + limit) < len(pool)
+    return pool[offset:offset + limit], has_more
+
+
 def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None, from_progress=False, smart_resume=False):
     t_r0 = time.time()
     deduped = _dedupe_metas(metas)
@@ -939,7 +1069,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                     "title": f"{base_title} ({disp_lbl})", "series_title": base_title,
                     "season": str(sn), "episode": str(en), "duration_sec": str(ep_dur) if ep_dur > 0 else "",
                     "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url,
-                    "return_to_season": "1",
+                    "return_to_season": "0" if from_progress else "1",
                 }), li, isFolder=False)
                 count += 1
                 continue
@@ -1150,66 +1280,6 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
     close_handle(handle, succeeded=True, cache_to_disc=False)
 
 
-def _fetch_genre_from_providers(cfg, section, genre_val, force_refresh=False):
-    cache_key = ("genre_all", section, genre_val.lower())
-    if not force_refresh:
-        cached = _get_cached_list(cache_key)
-        if isinstance(cached, list):
-            return list(cached)
-    targets = []
-    if cfg.get("manifest_url"):
-        targets.append(("pelis", cfg["manifest_url"]))
-    if cfg.get("reborn_manifest_url"):
-        targets.append(("reborn", cfg["reborn_manifest_url"]))
-    collected = []
-
-    def _one_provider(src_key, man_url):
-        man, _ = fetch_manifest(man_url, src_key, force_refresh)
-        out = []
-        for cat in (man.get("catalogs") or []):
-            if not isinstance(cat, dict):
-                continue
-            cid = str(cat.get("id") or "").strip()
-            if not cid or cid in REBORN_SEARCH_IDS:
-                continue
-            if normalize_section_type(cat.get("type")) != section:
-                continue
-            g_opts, _, _ = get_catalog_extra_info(cat)
-            if not g_opts or any(g.lower() == genre_val.lower() for g in g_opts):
-                url = build_catalog_url(man_url, str(cat.get("type") or section).strip(), cid, {"genre": genre_val})
-                try:
-                    resp, skipped_cd = http_get_with_provider_health(url, src_key, TIMEOUT)
-                    if not skipped_cd and resp is not None and int(resp.status_code or 0) == 200:
-                        for m in ((resp.json() or {}).get("metas") or []):
-                            if isinstance(m, dict):
-                                m_copy = dict(m)
-                                m_copy["_src"] = src_key
-                                out.append(m_copy)
-                except Exception:
-                    pass
-                break
-        return out
-
-    if targets:
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            for fut in as_completed([pool.submit(_one_provider, k, u) for k, u in targets]):
-                try:
-                    collected.extend(fut.result() or [])
-                except Exception:
-                    pass
-    deduped = _dedupe_metas(collected)
-    tmdb_tmp = enrich_metas_with_tmdb(deduped, section, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
-    ordered = [
-        item for _, item in sorted(
-            enumerate(deduped),
-            key=lambda p: (_extract_release_sort_key(p[1], tmdb_tmp.get(p[0])), -p[0]),
-            reverse=True,
-        )
-    ]
-    _set_cached_list(cache_key, ordered)
-    return ordered
-
-
 def list_catalog_items(handle, addon_url, cfg, params):
     if handle < 0:
         return
@@ -1219,14 +1289,17 @@ def list_catalog_items(handle, addon_url, cfg, params):
     is_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
     current_skip = int(skip_str) if skip_str.isdigit() else 0
 
-    if source == "all" and genre_val:
+    if source == "tmdb_genre" and genre_val:
         section = normalize_section_type(media_type)
-        metas = _fetch_genre_from_providers(cfg, section, genre_val, force_refresh=force_refresh)
-        page_metas = metas[current_skip:current_skip + SEARCH_GENRE_PAGE_SIZE]
-        render_metas_directory(handle, addon_url, cfg, page_metas, section, "reborn" if cfg.get("reborn_manifest_url") else "pelis", limit=SEARCH_GENRE_PAGE_SIZE, smart_resume=(is_widget and section == "series"))
-        if (current_skip + SEARCH_GENRE_PAGE_SIZE) < len(metas):
+        page_metas, has_more = _fetch_tmdb_genre_slice(section, genre_val, current_skip, SEARCH_GENRE_PAGE_SIZE, force_refresh=force_refresh)
+        if not page_metas and current_skip == 0:
+            notify(ADDON_NAME, f"Sin resultados en TMDb para '{genre_val}'", xbmcgui.NOTIFICATION_INFO)
+            close_handle(handle, succeeded=False)
+            return
+        render_metas_directory(handle, addon_url, cfg, page_metas, section, "pelis", limit=SEARCH_GENRE_PAGE_SIZE, smart_resume=(is_widget and section == "series"))
+        if has_more:
             next_skip = current_skip + SEARCH_GENRE_PAGE_SIZE
-            _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "catalog", "source": "all", "type": section, "id": "genre_all", "genre": genre_val, "skip": str(next_skip), "sort_recent": "1"}), next_skip)
+            _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "catalog", "source": "tmdb_genre", "type": section, "id": "genre_all", "genre": genre_val, "skip": str(next_skip), "sort_recent": "1"}), next_skip)
         xbmcplugin.setContent(handle, "tvshows" if section == "series" else "movies")
         close_handle(handle, succeeded=True, cache_to_disc=False)
         return
@@ -1310,33 +1383,38 @@ def search_catalogs(handle, addon_url, cfg, params):
             close_handle(handle, succeeded=False)
             return
         query = entered.strip()
-    targets = ([("pelis", cfg["manifest_url"])] if cfg.get("manifest_url") else []) + ([("reborn", cfg["reborn_manifest_url"])] if cfg.get("reborn_manifest_url") else [])
-    if not targets:
-        notify(ADDON_NAME, "No hay proveedores configurados", xbmcgui.NOTIFICATION_WARNING)
-        close_handle(handle, succeeded=False)
-        return
-    combined_metas = []
-    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-        for fut in as_completed([pool.submit(_search_single_provider, k, u, section, query) for k, u in targets]):
-            try:
-                combined_metas.extend(fut.result() or [])
-            except Exception:
-                pass
-    deduped = _dedupe_metas(combined_metas)
-    if not deduped:
+
+    cache_key = ("tmdb_search_pool", section, query.lower())
+    pool = _get_cached_list(cache_key)
+    if not isinstance(pool, list):
+        pool = []
+    target_len = offset + SEARCH_GENRE_PAGE_SIZE + 1
+    tmdb_page = (len(pool) // 20) + 1
+    max_pages = tmdb_page + 2
+    while len(pool) < target_len and tmdb_page <= max_pages:
+        batch = _tmdb_search_page(section, query, tmdb_page)
+        if not batch:
+            break
+        pool = _dedupe_metas(pool + batch)
+        tmdb_page += 1
+    if not pool:
+        targets = ([("pelis", cfg["manifest_url"])] if cfg.get("manifest_url") else []) + ([("reborn", cfg["reborn_manifest_url"])] if cfg.get("reborn_manifest_url") else [])
+        combined_metas = []
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool_ex:
+            for fut in as_completed([pool_ex.submit(_search_single_provider, k, u, section, query) for k, u in targets]):
+                try:
+                    combined_metas.extend(fut.result() or [])
+                except Exception:
+                    pass
+        pool = _dedupe_metas(combined_metas)
+    if not pool:
         notify(ADDON_NAME, f"Sin resultados para '{query}'", xbmcgui.NOTIFICATION_INFO)
         close_handle(handle, succeeded=False)
         return
-    tmdb_tmp = enrich_metas_with_tmdb(deduped, section, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
-    ordered = [
-        item for _, item in sorted(
-            enumerate(deduped),
-            key=lambda p: (_extract_release_sort_key(p[1], tmdb_tmp.get(p[0])), -p[0]),
-            reverse=True,
-        )
-    ]
-    render_metas_directory(handle, addon_url, cfg, ordered[offset:offset + SEARCH_GENRE_PAGE_SIZE], section, "reborn" if cfg.get("reborn_manifest_url") else "pelis", limit=SEARCH_GENRE_PAGE_SIZE, smart_resume=False)
-    if (offset + SEARCH_GENRE_PAGE_SIZE) < len(ordered):
+    _set_cached_list(cache_key, pool)
+    page_metas = pool[offset:offset + SEARCH_GENRE_PAGE_SIZE]
+    render_metas_directory(handle, addon_url, cfg, page_metas, section, "pelis", limit=SEARCH_GENRE_PAGE_SIZE, smart_resume=False)
+    if (offset + SEARCH_GENRE_PAGE_SIZE) < len(pool):
         _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "search", "section": section, "q": query, "offset": str(offset + SEARCH_GENRE_PAGE_SIZE)}), offset + SEARCH_GENRE_PAGE_SIZE)
     xbmcplugin.setContent(handle, "tvshows" if is_series else "movies")
     close_handle(handle, succeeded=True, cache_to_disc=False)
