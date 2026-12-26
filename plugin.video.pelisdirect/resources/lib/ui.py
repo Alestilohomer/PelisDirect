@@ -147,26 +147,28 @@ def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""
 
 
 def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_base_id, season, title, poster, background, clearlogo):
-    if not series_id or parse_int_safe(season, 0) <= 0:
+    s_num = parse_int_safe(season, 0)
+    if not series_id or s_num <= 0:
         return
     if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
         return
     cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
     if "action=episodes" in cur_folder or "action=seasons" in cur_folder:
         return
-    seasons_url = build_plugin_url(addon_url, {
-        "action": "seasons",
+    episodes_url = build_plugin_url(addon_url, {
+        "action": "episodes",
         "source": source or "pelis",
         "meta_type": meta_type or "series",
         "series_id": series_id,
         "pelis_base_id": pelis_base_id or "",
+        "season": str(s_num),
         "title": title or "Serie",
         "poster": poster or "",
         "background": background or "",
         "clearlogo": clearlogo or "",
     })
     try:
-        xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
+        xbmc.executebuiltin(f"ActivateWindow(Videos,{episodes_url},return)")
     except Exception:
         pass
 
@@ -867,18 +869,25 @@ def _tmdb_discover_page(section, genre_val, tmdb_page):
     endpoint = "tv" if is_series else "movie"
     genre_id = _TMDB_GENRE_IDS.get(str(genre_val or "").strip().lower())
     today_str = time.strftime("%Y-%m-%d")
+
     params = {
         "api_key": TMDB_PUBLIC_API_KEY,
         "language": "es-ES",
-        "sort_by": "primary_release_date.desc" if not is_series else "first_air_date.desc",
+        "sort_by": "first_air_date.desc" if is_series else "primary_release_date.desc",
         "page": int(tmdb_page),
     }
     if is_series:
         params["first_air_date.lte"] = today_str
+        params["vote_count.gte"] = "5"
     else:
+        params["region"] = "ES"
+        params["with_release_type"] = "3|4|5|6"
+        params["release_date.lte"] = today_str
         params["primary_release_date.lte"] = today_str
+
     if genre_id:
         params["with_genres"] = str(genre_id)
+
     try:
         resp = get_http_session().get(f"https://api.themoviedb.org/3/discover/{endpoint}", params=params, timeout=6.0)
         if not resp.ok:
@@ -898,6 +907,7 @@ def _tmdb_discover_page(section, genre_val, tmdb_page):
             yr = date_str[:4]
             poster = f"https://image.tmdb.org/t/p/w500{r['poster_path']}" if r.get("poster_path") else ""
             bg = f"https://image.tmdb.org/t/p/w1280{r['backdrop_path']}" if r.get("backdrop_path") else ""
+            vote = round(float(r.get("vote_average") or 0.0), 1)
             out.append({
                 "id": f"tmdb:{tid}",
                 "tmdb_id": tid,
@@ -911,7 +921,8 @@ def _tmdb_discover_page(section, genre_val, tmdb_page):
                 "background": bg,
                 "description": sanitize_plot_text(r.get("overview") or ""),
                 "overview": sanitize_plot_text(r.get("overview") or ""),
-                "rating": round(float(r.get("vote_average") or 0.0), 1),
+                "rating": vote,
+                "imdbRating": str(vote) if vote > 0 else "",
             })
         return out
     except Exception:
@@ -946,6 +957,7 @@ def _tmdb_search_page(section, query, tmdb_page):
             yr = date_str[:4]
             poster = f"https://image.tmdb.org/t/p/w500{r['poster_path']}" if r.get("poster_path") else ""
             bg = f"https://image.tmdb.org/t/p/w1280{r['backdrop_path']}" if r.get("backdrop_path") else ""
+            vote = round(float(r.get("vote_average") or 0.0), 1)
             out.append({
                 "id": f"tmdb:{tid}",
                 "tmdb_id": tid,
@@ -959,7 +971,8 @@ def _tmdb_search_page(section, query, tmdb_page):
                 "background": bg,
                 "description": sanitize_plot_text(r.get("overview") or ""),
                 "overview": sanitize_plot_text(r.get("overview") or ""),
-                "rating": round(float(r.get("vote_average") or 0.0), 1),
+                "rating": vote,
+                "imdbRating": str(vote) if vote > 0 else "",
             })
         return out
     except Exception:
