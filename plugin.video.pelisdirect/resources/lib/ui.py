@@ -147,8 +147,6 @@ def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""
 
 
 def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_base_id, season, title, poster, background, clearlogo):
-    # En navegación normal desde el add-on, Kodi ya mantiene la pila al cancelar.
-    # Solo actualizamos si estamos fuera de seasons/episodes (por ejemplo, desde un widget).
     if not series_id or parse_int_safe(season, 0) <= 0:
         return
     if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
@@ -156,20 +154,19 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
     cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
     if "action=episodes" in cur_folder or "action=seasons" in cur_folder:
         return
-    episodes_url = build_plugin_url(addon_url, {
-        "action": "episodes",
+    seasons_url = build_plugin_url(addon_url, {
+        "action": "seasons",
         "source": source or "pelis",
         "meta_type": meta_type or "series",
         "series_id": series_id,
         "pelis_base_id": pelis_base_id or "",
-        "season": str(int(season)),
         "title": title or "Serie",
         "poster": poster or "",
         "background": background or "",
         "clearlogo": clearlogo or "",
     })
     try:
-        xbmc.executebuiltin(f"Container.Update({episodes_url})")
+        xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
     except Exception:
         pass
 
@@ -869,12 +866,17 @@ def _tmdb_discover_page(section, genre_val, tmdb_page):
     is_series = section == "series"
     endpoint = "tv" if is_series else "movie"
     genre_id = _TMDB_GENRE_IDS.get(str(genre_val or "").strip().lower())
+    today_str = time.strftime("%Y-%m-%d")
     params = {
         "api_key": TMDB_PUBLIC_API_KEY,
         "language": "es-ES",
         "sort_by": "primary_release_date.desc" if not is_series else "first_air_date.desc",
         "page": int(tmdb_page),
     }
+    if is_series:
+        params["first_air_date.lte"] = today_str
+    else:
+        params["primary_release_date.lte"] = today_str
     if genre_id:
         params["with_genres"] = str(genre_id)
     try:
@@ -889,8 +891,10 @@ def _tmdb_discover_page(section, genre_val, tmdb_page):
             tid = str(r.get("id") or "").strip()
             if not tid:
                 continue
-            title = str((r.get("name") if is_series else r.get("title")) or r.get("title") or r.get("name") or "").strip()
             date_str = str((r.get("first_air_date") if is_series else r.get("release_date")) or "").strip()
+            if not date_str or not is_aired_date(date_str, False):
+                continue
+            title = str((r.get("name") if is_series else r.get("title")) or r.get("title") or r.get("name") or "").strip()
             yr = date_str[:4]
             poster = f"https://image.tmdb.org/t/p/w500{r['poster_path']}" if r.get("poster_path") else ""
             bg = f"https://image.tmdb.org/t/p/w1280{r['backdrop_path']}" if r.get("backdrop_path") else ""
@@ -1069,7 +1073,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                     "title": f"{base_title} ({disp_lbl})", "series_title": base_title,
                     "season": str(sn), "episode": str(en), "duration_sec": str(ep_dur) if ep_dur > 0 else "",
                     "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url,
-                    "return_to_season": "0" if from_progress else "1",
+                    "return_to_season": "1",
                 }), li, isFolder=False)
                 count += 1
                 continue
@@ -1286,7 +1290,9 @@ def list_catalog_items(handle, addon_url, cfg, params):
     source, media_type, catalog_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("type") or "movie").strip(), str(params.get("id") or "").strip()
     genre_val, skip_str, sort_recent = str(params.get("genre") or "").strip(), str(params.get("skip") or "").strip(), str(params.get("sort_recent") or "").strip() == "1"
     force_refresh = str(params.get("refresh") or "").strip() == "1"
-    is_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
+    explicit_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
+    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
+    is_widget = explicit_widget or (not in_video_nav)
     current_skip = int(skip_str) if skip_str.isdigit() else 0
 
     if source == "tmdb_genre" and genre_val:
