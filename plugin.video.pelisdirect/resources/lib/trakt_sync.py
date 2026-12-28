@@ -1379,7 +1379,12 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
         if max_pct > 98.0 or final_pct > 98.0:
             if start_sent:
                 send_trakt_scrobble_action("stop", cfg, 100.0, media_id, media_type, clean_show_title, season, episode, False)
+            clear_trakt_playback_if_present(
+                cfg, media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""),
+                bool(info.get("is_series")), season, episode, True, clean_title or clean_show_title,
+            )
             ok = send_trakt_watched_state(cfg, True, media_id, media_type, clean_show_title, season, episode, silent=True)
+            load_trakt_db_disk(force_reload=True)
             if callable(on_completed_next_episode):
                 on_completed_next_episode()
             elif ok:
