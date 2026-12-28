@@ -1024,7 +1024,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     limited_metas = deduped[:limit] if (isinstance(limit, int) and limit > 0) else deduped
     tmdb_by_idx = enrich_metas_with_tmdb(limited_metas, default_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
     has_trakt = bool(get_trakt_access_token(cfg, False))
-    db_obj = load_trakt_db_disk() if has_trakt else {}
+    db_obj = load_trakt_db_disk(force_reload=(from_progress or is_widget)) if has_trakt else {}
     watched_sets = get_trakt_watched_sets(cfg, False) if has_trakt else {"movie_imdb": set(), "movie_tmdb": set(), "show_watched": {}, "season_watched": {}, "episodes": set()}
     pb_map = (db_obj.get("playback") or {}) if has_trakt else {}
 
@@ -1140,7 +1140,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
     if not isinstance(data, list):
         close_handle(handle, succeeded=False)
         return
-    db = load_trakt_db_disk()
+    db = load_trakt_db_disk(force_reload=True)
     sp, sw, pb_map = db.get("shows_progress") or {}, db.get("show_watched") or {}, db.get("playback") or {}
 
     def _lookup_keys(media_id, imdb_val, tmdb_num, trakt_num, title_val):
@@ -1242,7 +1242,9 @@ def list_trakt_watchlist(handle, addon_url, cfg, params):
     mtype = str(params.get("media_type") or "movies").strip().lower()
     is_series = (mtype if mtype in ("movies", "shows") else "movies") == "shows"
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
-    is_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
+    explicit_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
+    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
+    is_widget = explicit_widget or (not in_video_nav)
     data = trakt_request("GET", f"/sync/watchlist/{'shows' if is_series else 'movies'}", cfg, auth_required=True)
     if not isinstance(data, list):
         data = trakt_request("GET", "/sync/watchlist", cfg, {"extended": "full"}, auth_required=True)
@@ -1335,7 +1337,9 @@ def list_catalog_items(handle, addon_url, cfg, params):
     source, media_type, catalog_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("type") or "movie").strip(), str(params.get("id") or "").strip()
     genre_val, skip_str, sort_recent = str(params.get("genre") or "").strip(), str(params.get("skip") or "").strip(), str(params.get("sort_recent") or "").strip() == "1"
     force_refresh = str(params.get("refresh") or "").strip() == "1"
-    is_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
+    explicit_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
+    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
+    is_widget = explicit_widget or (not in_video_nav)
     current_skip = int(skip_str) if skip_str.isdigit() else 0
 
     if source == "tmdb_genre" and genre_val:
@@ -1511,7 +1515,7 @@ def list_series_seasons(handle, addon_url, cfg, params):
         close_handle(handle, succeeded=False)
         return
 
-    db_obj = load_trakt_db_disk()
+    db_obj = load_trakt_db_disk(force_reload=True)
     watched_sets = get_trakt_watched_sets(cfg, False)
     for s_num in seasons_found:
         s_info = seasons_meta.get(str(s_num)) if isinstance(seasons_meta.get(str(s_num)), dict) else {}
@@ -1588,7 +1592,7 @@ def list_season_episodes(handle, addon_url, cfg, params):
     canon_key = link_and_resolve_canon(resolved_base_id or series_id, imdb_id, tmdb_id, "", orig_show_title, is_series=True, persist=False)[0] if _HAS_ID_GRAPH else (resolved_base_id or series_id)
     default_ep_duration = int(tmdb_full.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
-    db_obj = load_trakt_db_disk()
+    db_obj = load_trakt_db_disk(force_reload=True)
     watched_sets = get_trakt_watched_sets(cfg, False)
     pb_map = db_obj.get("playback") or {}
 
