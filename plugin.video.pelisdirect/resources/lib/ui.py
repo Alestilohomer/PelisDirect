@@ -87,13 +87,6 @@ _LIST_CACHE_LOCK = threading.Lock()
 LIST_CACHE_TTL = 600.0
 SEARCH_GENRE_PAGE_SIZE = 25
 
-_NAV_PROP_SEASONS_URL = "PelisDirect.Nav.SeasonsUrl"
-_NAV_PROP_SERIES_KEY = "PelisDirect.Nav.SeriesKey"
-_NAV_PROP_TS = "PelisDirect.Nav.Ts"
-_NAV_PROP_ARMED = "PelisDirect.Nav.Armed"
-_NAV_WATCHER_LOCK = threading.Lock()
-_NAV_WATCHER_RUNNING = False
-
 _TMDB_GENRE_IDS = {
     "acción": 28, "accion": 28, "action": 28,
     "aventura": 12, "adventure": 12,
@@ -155,86 +148,6 @@ def build_art_dict(poster="", background="", clearlogo="", thumb="", clearart=""
     return art
 
 
-def _clear_seasons_nav_context():
-    try:
-        win = xbmcgui.Window(10000)
-        win.clearProperty(_NAV_PROP_SEASONS_URL)
-        win.clearProperty(_NAV_PROP_SERIES_KEY)
-        win.clearProperty(_NAV_PROP_TS)
-        win.clearProperty(_NAV_PROP_ARMED)
-    except Exception:
-        pass
-
-
-def _ensure_episodes_back_watcher():
-    global _NAV_WATCHER_RUNNING
-    with _NAV_WATCHER_LOCK:
-        if _NAV_WATCHER_RUNNING:
-            return
-        _NAV_WATCHER_RUNNING = True
-
-    def _watch():
-        global _NAV_WATCHER_RUNNING
-        try:
-            deadline = time.time() + 25.0
-            saw_episodes = False
-            while time.time() < deadline:
-                xbmc.sleep(250)
-                win = xbmcgui.Window(10000)
-                if (win.getProperty(_NAV_PROP_ARMED) or "0") != "1":
-                    break
-                if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
-                    continue
-                folder = xbmc.getInfoLabel("Container.FolderPath") or ""
-                if "action=episodes" in folder:
-                    saw_episodes = True
-                    continue
-                if "action=seasons" in folder:
-                    _clear_seasons_nav_context()
-                    break
-                if saw_episodes and xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"):
-                    seasons_url = _consume_seasons_nav_context()
-                    if seasons_url:
-                        try:
-                            xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
-                        except Exception:
-                            pass
-                    break
-        finally:
-            with _NAV_WATCHER_LOCK:
-                _NAV_WATCHER_RUNNING = False
-
-    threading.Thread(target=_watch, daemon=True).start()
-
-
-def _store_seasons_nav_context(series_id, seasons_url, arm_back_to_seasons=False):
-    try:
-        win = xbmcgui.Window(10000)
-        win.setProperty(_NAV_PROP_SERIES_KEY, str(series_id or ""))
-        win.setProperty(_NAV_PROP_SEASONS_URL, str(seasons_url or ""))
-        win.setProperty(_NAV_PROP_TS, str(time.time()))
-        win.setProperty(_NAV_PROP_ARMED, "1" if arm_back_to_seasons else "0")
-    except Exception:
-        pass
-    if arm_back_to_seasons:
-        _ensure_episodes_back_watcher()
-
-
-def _consume_seasons_nav_context(series_id=None):
-    try:
-        win = xbmcgui.Window(10000)
-        saved_key = win.getProperty(_NAV_PROP_SERIES_KEY) or ""
-        saved_url = win.getProperty(_NAV_PROP_SEASONS_URL) or ""
-        saved_ts = float(win.getProperty(_NAV_PROP_TS) or "0")
-        armed = (win.getProperty(_NAV_PROP_ARMED) or "0") == "1"
-        if armed and saved_url and (time.time() - saved_ts) < 180.0 and (not series_id or saved_key == str(series_id)):
-            _clear_seasons_nav_context()
-            return saved_url
-    except Exception:
-        pass
-    return ""
-
-
 def _build_seasons_url(addon_url, source, meta_type, series_id, pelis_base_id, title, poster, background, clearlogo):
     return build_plugin_url(addon_url, {
         "action": "seasons",
@@ -256,10 +169,6 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
     if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
         return
     seasons_url = _build_seasons_url(addon_url, source, meta_type, series_id, pelis_base_id, title, poster, background, clearlogo)
-    _store_seasons_nav_context(series_id, seasons_url, arm_back_to_seasons=True)
-    cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
-    if "action=episodes" in cur_folder or "action=seasons" in cur_folder:
-        return
     episodes_url = build_plugin_url(addon_url, {
         "action": "episodes",
         "source": source or "pelis",
@@ -274,8 +183,14 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
         "from_widget": "1" if from_widget else "0",
         "from_play_cancel": "1",
     })
+    cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
+    if "action=episodes" in cur_folder:
+        return
     try:
-        xbmc.executebuiltin(f"ActivateWindow(Videos,{episodes_url},return)")
+        if "action=seasons" not in cur_folder:
+            xbmc.executebuiltin(f"Container.Update({seasons_url})")
+            xbmc.sleep(150)
+        xbmc.executebuiltin(f"Container.Update({episodes_url})")
     except Exception:
         pass
 
@@ -1566,7 +1481,6 @@ def search_catalogs(handle, addon_url, cfg, params):
 def list_series_seasons(handle, addon_url, cfg, params):
     if handle < 0:
         return
-    _clear_seasons_nav_context()
     source, meta_type, series_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("meta_type") or "series").strip().lower(), str(params.get("series_id") or "").strip()
     pelis_base_param = str(params.get("pelis_base_id") or "").strip()
     series_title, poster, background, clearlogo = str(params.get("title") or "Serie").strip(), str(params.get("poster") or "").strip(), str(params.get("background") or "").strip(), str(params.get("clearlogo") or "").strip()
@@ -1665,7 +1579,6 @@ def list_season_episodes(handle, addon_url, cfg, params):
     pelis_base_id, target_season = str(params.get("pelis_base_id") or "").strip(), parse_int_safe(params.get("season") or "1", 1)
     smart_season = str(params.get("smart_season") or "").strip() == "1"
     from_widget = str(params.get("from_widget") or "").strip() == "1"
-    from_play_cancel = str(params.get("from_play_cancel") or "").strip() == "1"
     series_title, poster, background, clearlogo = str(params.get("title") or "Serie").strip(), str(params.get("poster") or "").strip(), str(params.get("background") or "").strip(), str(params.get("clearlogo") or "").strip()
     force_refresh = str(params.get("refresh") or "").strip() == "1"
     if not series_id:
@@ -1701,9 +1614,6 @@ def list_season_episodes(handle, addon_url, cfg, params):
                 picked_season = sn
                 break
         target_season = picked_season if picked_season is not None else seasons_nums[-1]
-
-    seasons_url = _build_seasons_url(addon_url, source, meta_type, series_id, resolved_base_id, series_title_es, poster, background, clearlogo)
-    _store_seasons_nav_context(series_id, seasons_url, arm_back_to_seasons=(from_widget or from_play_cancel))
 
     episodes = sorted(_dedupe_season_episodes([v for v in (meta.get("videos") or []) if isinstance(v, dict) and parse_int_safe(v.get("season"), -1) == target_season and is_aired_date(str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip(), False)]), key=lambda v: parse_int_safe(v.get("episode"), 0))
 
