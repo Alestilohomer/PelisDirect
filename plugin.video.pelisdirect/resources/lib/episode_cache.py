@@ -11,7 +11,7 @@ TTL_NO_STREAMS_RECENT_SEC = min(STREAM_EMPTY_TTL, 900)
 TTL_NO_STREAMS_OLD_SEC = max(STREAM_EMPTY_TTL, 7200)
 PROVIDER_COOLDOWN_SEC = 900
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _MEM = None
 _PROVIDER_COOLDOWN = {}
 
@@ -31,10 +31,10 @@ def load_episode_cache(force_reload=False):
     global _MEM
     with _LOCK:
         if not force_reload and isinstance(_MEM, dict):
-            return _MEM
+            return dict(_MEM)
         data = _load_json_safe(EPISODE_CACHE_PATH, {})
-        _MEM = data if isinstance(data, dict) else {}
-        return _MEM
+        _MEM = dict(data) if isinstance(data, dict) else {}
+        return dict(_MEM)
 
 
 def save_episode_cache(cache_obj):
@@ -92,13 +92,14 @@ def record_episode_availability(canon_key, season, episode, has_streams, stream_
     key = _make_ep_key(canon_key, season, episode)
     if not key:
         return
-    cache = load_episode_cache()
-    cache[key] = {
-        "has_streams": bool(has_streams),
-        "stream_count": int(stream_count or 0),
-        "ts": time.time(),
-    }
-    save_episode_cache(cache)
+    with _LOCK:
+        cache = load_episode_cache()
+        cache[key] = {
+            "has_streams": bool(has_streams),
+            "stream_count": int(stream_count or 0),
+            "ts": time.time(),
+        }
+        save_episode_cache(cache)
 
 
 def invalidate_season_missing_cache(canon_key, season):
@@ -106,11 +107,12 @@ def invalidate_season_missing_cache(canon_key, season):
     if not ck:
         return
     prefix = f"{ck}:{int(season)}:"
-    cache = load_episode_cache(force_reload=True)
-    changed = False
-    for k in list(cache.keys()):
-        if str(k).startswith(prefix) and isinstance(cache.get(k), dict) and not cache[k].get("has_streams"):
-            cache.pop(k, None)
-            changed = True
-    if changed:
-        save_episode_cache(cache)
+    with _LOCK:
+        cache = load_episode_cache(force_reload=True)
+        changed = False
+        for k in list(cache.keys()):
+            if str(k).startswith(prefix) and isinstance(cache.get(k), dict) and not cache[k].get("has_streams"):
+                cache.pop(k, None)
+                changed = True
+        if changed:
+            save_episode_cache(cache)
