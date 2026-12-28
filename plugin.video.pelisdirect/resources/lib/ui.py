@@ -183,14 +183,9 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
         "from_widget": "1" if from_widget else "0",
         "from_play_cancel": "1",
     })
-    cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
-    if "action=episodes" in cur_folder:
-        return
     try:
-        if "action=seasons" not in cur_folder:
-            xbmc.executebuiltin(f"Container.Update({seasons_url})")
-            xbmc.sleep(150)
-        xbmc.executebuiltin(f"Container.Update({episodes_url})")
+        xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
+        xbmc.executebuiltin(f"AlarmClock(PelisDirectEp,Container.Update({episodes_url}),0.01,silent)")
     except Exception:
         pass
 
