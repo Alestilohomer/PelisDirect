@@ -370,7 +370,6 @@ def invalidate_trakt_db_mem():
 
 
 def _mirror_watched_to_kodi_library(mark_watched, imdb_id="", tmdb_id="", title="", is_series=False, season=0, episode=0):
-    """Espeja estado en MyVideos vía JSON-RPC si el ítem existe en la biblioteca local."""
     try:
         playcount = 1 if mark_watched else 0
         if not is_series:
@@ -506,7 +505,8 @@ def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, e
             if (imdb and imdb in movie_imdb) or (tmdb and tmdb in movie_tmdb):
                 continue
             for k in ([imdb] if imdb else []) + ([f"tmdb:{tmdb}"] if tmdb else []):
-                if k and k not in merged_pb and isinstance(prev_pb.get(k), dict) and 0.5 <= float(prev_pb[k].get("progress") or 0.0) < 90.0:
+                pct_p = float((prev_pb.get(k) or {}).get("progress") or 0.0)
+                if k and k not in merged_pb and TRAKT_PROGRESS_MIN_THRESHOLD <= pct_p <= (TRAKT_WATCH_THRESHOLD * 100.0):
                     merged_pb[k] = dict(prev_pb[k])
     hist_shows = trakt_request("GET", "/users/me/history/shows", cfg, params={"page": "1", "limit": "25"}, auth_required=True, notify_missing=False, timeout_sec=4.0)
     if isinstance(hist_shows, list):
@@ -523,18 +523,20 @@ def _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, e
             if any(ck in episodes_set for ck in cand_keys):
                 continue
             for k in cand_keys:
-                if k and k not in merged_pb and isinstance(prev_pb.get(k), dict) and 0.5 <= float(prev_pb[k].get("progress") or 0.0) < 90.0:
+                pct_p = float((prev_pb.get(k) or {}).get("progress") or 0.0)
+                if k and k not in merged_pb and TRAKT_PROGRESS_MIN_THRESHOLD <= pct_p <= (TRAKT_WATCH_THRESHOLD * 100.0):
                     merged_pb[k] = dict(prev_pb[k])
     return merged_pb
 
 
 def _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set, bridges_batch=None):
     pb_map = {}
+    max_pct = TRAKT_WATCH_THRESHOLD * 100.0
     for entry in (pb_data or []):
         if not isinstance(entry, dict):
             continue
         pct, pb_id = float(entry.get("progress") or 0.0), entry.get("id")
-        if pct <= 0.0 or pct >= 90.0:
+        if pct < TRAKT_PROGRESS_MIN_THRESHOLD or pct > max_pct:
             continue
         if str(entry.get("type") or "movie").strip().lower() == "episode":
             ids = ((entry.get("show") or {}).get("ids") or {})
@@ -690,7 +692,6 @@ def _run_trakt_sync_core(cfg, show_progress=False, notify_result=False):
     pb_map = _build_playback_map_from_remote(pb_data, movie_imdb, movie_tmdb, episodes_set, bridges_batch=bridges_batch)
     pb_map = _merge_history_fallback_into_playback(cfg, pb_map, movie_imdb, movie_tmdb, episodes_set, prev_playback)
 
-    # Propaga equivalencias imdb/tmdb/title dentro de trakt_db.json para evitar claves huérfanas como title:badmonkey
     if _HAS_ID_GRAPH:
         try:
             graph = load_graph()
@@ -933,7 +934,8 @@ def get_trakt_playback_map(cfg, refresh_if_stale=False):
 def has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id=""):
     clean_imdb, clean_tmdb, _ = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     prefixes = ([f"{clean_imdb}:"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:"] if clean_tmdb else [])
-    if prefixes and any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items()):
+    max_pct = TRAKT_WATCH_THRESHOLD * 100.0
+    if prefixes and any(isinstance(rec, dict) and TRAKT_PROGRESS_MIN_THRESHOLD <= float(rec.get("progress") or 0.0) <= max_pct and any(str(k).startswith(p) for p in prefixes) for k, rec in (pb_map or {}).items()):
         return True
     if clean_tmdb and not clean_imdb:
         ri = get_bridged_imdb_for_tmdb(clean_tmdb, True) if _HAS_ID_GRAPH else ""
@@ -943,7 +945,7 @@ def has_any_show_playback_progress(pb_map, imdb_id="", tmdb_id="", media_id=""):
                 record_bridge(str(ri).strip(), clean_tmdb, "", True)
         if ri and str(ri).startswith("tt"):
             p_imdb = f"{str(ri).strip()}:"
-            return any(isinstance(rec, dict) and 0.5 <= float(rec.get("progress") or 0.0) < 90.0 and str(k).startswith(p_imdb) for k, rec in (pb_map or {}).items())
+            return any(isinstance(rec, dict) and TRAKT_PROGRESS_MIN_THRESHOLD <= float(rec.get("progress") or 0.0) <= max_pct and str(k).startswith(p_imdb) for k, rec in (pb_map or {}).items())
     return False
 
 
@@ -963,14 +965,15 @@ def get_trakt_resume_info(cfg, media_id="", imdb_id="", tmdb_id="", is_series=Fa
                 keys.append(f"{str(ri).strip()}:{sn}:{en}")
     else:
         keys = ([clean_imdb] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}"] if clean_tmdb else [])
+    max_pct = TRAKT_WATCH_THRESHOLD * 100.0
     stale_keys, matched = [], None
     for k in keys:
         rec = pb_map.get(k)
         if isinstance(rec, dict):
             pct = float(rec.get("progress") or 0.0)
-            if pct >= 90.0:
+            if pct > max_pct or pct < TRAKT_PROGRESS_MIN_THRESHOLD:
                 stale_keys.append(k)
-            elif 0.5 <= pct < 90.0 and matched is None:
+            elif TRAKT_PROGRESS_MIN_THRESHOLD <= pct <= max_pct and matched is None:
                 eff_total = float(duration_sec or 5400)
                 matched = {"progress": pct, "resume_sec": (pct / 100.0) * eff_total, "total_sec": eff_total, "playback_id": rec.get("playback_id")}
     if stale_keys:
@@ -1369,20 +1372,34 @@ def monitor_playback_for_trakt(cfg, media_id="", media_type="movie", title="", s
         if _is_superseded():
             return
         final_ratio = float(last_progress or 0.0)
-        if max_progress >= TRAKT_WATCH_THRESHOLD:
+        final_pct = final_ratio * 100.0
+        max_pct = max_progress * 100.0
+        info = parse_media_identifiers(media_id, media_type, clean_show_title, season, episode)
+        ids, clean_title = _resolve_ids_for_trakt(info, media_id, clean_show_title)
+        if max_pct > 98.0 or final_pct > 98.0:
             if start_sent:
-                send_trakt_scrobble_action("stop", cfg, min(100.0, max(max_progress, final_ratio) * 100.0), media_id, media_type, clean_show_title, season, episode, False)
+                send_trakt_scrobble_action("stop", cfg, 100.0, media_id, media_type, clean_show_title, season, episode, False)
             ok = send_trakt_watched_state(cfg, True, media_id, media_type, clean_show_title, season, episode, silent=True)
             if callable(on_completed_next_episode):
                 on_completed_next_episode()
             elif ok:
                 invalidate_trakt_db_mem()
                 trigger_kodi_widgets_refresh(delay_ms=1100, allow_container_refresh=False)
-        elif start_sent:
-            send_trakt_scrobble_action("stop", cfg, min(89.9, max(0.0, final_ratio) * 100.0), media_id, media_type, clean_show_title, season, episode, False)
+        elif TRAKT_PROGRESS_MIN_THRESHOLD <= final_pct <= 98.0:
+            if start_sent:
+                send_trakt_scrobble_action("stop", cfg, min(98.0, max(TRAKT_PROGRESS_MIN_THRESHOLD, final_pct)), media_id, media_type, clean_show_title, season, episode, False)
             xbmc.sleep(1200)
             if refresh_trakt_playback_only(cfg):
                 invalidate_trakt_db_mem()
                 trigger_kodi_widgets_refresh(delay_ms=600, allow_container_refresh=False)
+        else:
+            if start_sent:
+                send_trakt_scrobble_action("stop", cfg, 0.0, media_id, media_type, clean_show_title, season, episode, False)
+            clear_trakt_playback_if_present(
+                cfg, media_id, str(ids.get("imdb") or ""), str(ids.get("tmdb") or ""),
+                bool(info.get("is_series")), season, episode, True, clean_title or clean_show_title,
+            )
+            invalidate_trakt_db_mem()
+            trigger_kodi_widgets_refresh(delay_ms=600, allow_container_refresh=False)
 
     threading.Thread(target=_worker, daemon=True).start()
