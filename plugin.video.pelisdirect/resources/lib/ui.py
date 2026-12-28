@@ -782,10 +782,12 @@ def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source=
     )
     if best_pb:
         sn, en = best_pb
-        matched = next((v for v in vids if parse_int_safe(v.get("season"), 0) == sn and parse_int_safe(v.get("episode"), 0) == en), {})
-        ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
-        raw_t = str(matched.get("title") or matched.get("name") or f"Episodio {en}").strip()
-        return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(matched) or default_dur
+        already_watched = is_item_watched_in_trakt(cfg, resolved_base or clean_mid, clean_imdb, clean_tmdb, title, True, sn, en, watched_sets=watched_sets, db_obj=db_obj)
+        if not already_watched:
+            matched = next((v for v in vids if parse_int_safe(v.get("season"), 0) == sn and parse_int_safe(v.get("episode"), 0) == en), {})
+            ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
+            raw_t = str(matched.get("title") or matched.get("name") or f"Episodio {en}").strip()
+            return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(matched) or default_dur
 
     for v in vids:
         sn, en = parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)
@@ -1058,7 +1060,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
             watched_flag, resume_info, _, _ = _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title, False, duration_sec, pb_map, has_trakt, watched_sets, db_obj)
 
         has_series_progress = is_series and (show_watched_eps > 0 or has_series_pb)
-        want_next_ep = is_series and (from_progress or (smart_resume and has_series_progress and not watched_flag))
+        want_next_ep = is_series and (from_progress or (is_widget and smart_resume and has_series_progress and not watched_flag))
         row_idx = len(rows_data)
         rows_data.append({
             "meta": meta, "item_id": item_id, "canonical_id": canonical_id, "canon_key": canon_key,
@@ -1133,9 +1135,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         return
     t0 = time.time()
     offset = max(0, parse_int_safe((params or {}).get("offset") or "0", 0))
-    explicit_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
-    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
-    is_widget = explicit_widget or (not in_video_nav)
+    is_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
     data = trakt_fetch_paginated("/sync/watched/shows", cfg, {"extended": "noseasons"}, TRAKT_PAGE_LIMIT)
     if not isinstance(data, list):
         close_handle(handle, succeeded=False)
@@ -1242,9 +1242,7 @@ def list_trakt_watchlist(handle, addon_url, cfg, params):
     mtype = str(params.get("media_type") or "movies").strip().lower()
     is_series = (mtype if mtype in ("movies", "shows") else "movies") == "shows"
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
-    explicit_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
-    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
-    is_widget = explicit_widget or (not in_video_nav)
+    is_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
     data = trakt_request("GET", f"/sync/watchlist/{'shows' if is_series else 'movies'}", cfg, auth_required=True)
     if not isinstance(data, list):
         data = trakt_request("GET", "/sync/watchlist", cfg, {"extended": "full"}, auth_required=True)
@@ -1337,9 +1335,7 @@ def list_catalog_items(handle, addon_url, cfg, params):
     source, media_type, catalog_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("type") or "movie").strip(), str(params.get("id") or "").strip()
     genre_val, skip_str, sort_recent = str(params.get("genre") or "").strip(), str(params.get("skip") or "").strip(), str(params.get("sort_recent") or "").strip() == "1"
     force_refresh = str(params.get("refresh") or "").strip() == "1"
-    explicit_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
-    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
-    is_widget = explicit_widget or (not in_video_nav)
+    is_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
     current_skip = int(skip_str) if skip_str.isdigit() else 0
 
     if source == "tmdb_genre" and genre_val:
