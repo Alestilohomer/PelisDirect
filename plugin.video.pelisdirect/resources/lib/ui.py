@@ -182,10 +182,16 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
         "clearlogo": clearlogo or "",
         "from_widget": "1" if from_widget else "0",
         "from_play_cancel": "1",
+        "refresh": "1",
     })
+    cur_folder = xbmc.getInfoLabel("Container.FolderPath") or ""
+    if "action=episodes" in cur_folder:
+        return
     try:
-        xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
-        xbmc.executebuiltin(f"AlarmClock(PelisDirectEp,Container.Update({episodes_url}),0.01,silent)")
+        if "action=seasons" not in cur_folder:
+            xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
+            xbmc.sleep(350)
+        xbmc.executebuiltin(f"Container.Update({episodes_url})")
     except Exception:
         pass
 
@@ -759,6 +765,21 @@ def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source=
     clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
     prefixes = ([f"{clean_imdb}:"] if clean_imdb else []) + ([f"tmdb:{clean_tmdb}:"] if clean_tmdb else [])
     max_pct = TRAKT_WATCH_THRESHOLD * 100.0
+
+    meta = fetch_series_meta(cfg, clean_mid, source, meta_type or "series", title)
+    resolved_base = extract_pelis_compatible_id(meta, clean_mid)
+    default_dur = extract_duration_seconds(meta)
+    vids = sorted(
+        [v for v in (meta.get("videos") or []) if isinstance(v, dict) and parse_int_safe(v.get("season"), 0) > 0 and parse_int_safe(v.get("episode"), 0) > 0 and is_aired_date(str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip(), False)],
+        key=lambda v: (parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)),
+    )
+
+    watched_pairs = set()
+    for v in vids:
+        sn, en = parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)
+        if is_item_watched_in_trakt(cfg, resolved_base or clean_mid, clean_imdb, clean_tmdb, title, True, sn, en, watched_sets=watched_sets, db_obj=db_obj):
+            watched_pairs.add((sn, en))
+
     best_pb = None
     for k, rec in (pb_map or {}).items():
         if not isinstance(rec, dict):
@@ -770,29 +791,19 @@ def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source=
             parts = str(k).split(":")
             if len(parts) >= 3 and parts[-2].isdigit() and parts[-1].isdigit():
                 pair = (int(parts[-2]), int(parts[-1]))
-                if best_pb is None or pair > best_pb:
+                if pair not in watched_pairs and (best_pb is None or pair > best_pb):
                     best_pb = pair
 
-    meta = fetch_series_meta(cfg, clean_mid, source, meta_type or "series", title)
-    resolved_base = extract_pelis_compatible_id(meta, clean_mid)
-    default_dur = extract_duration_seconds(meta)
-    vids = sorted(
-        [v for v in (meta.get("videos") or []) if isinstance(v, dict) and parse_int_safe(v.get("season"), 0) > 0 and parse_int_safe(v.get("episode"), 0) > 0 and is_aired_date(str(v.get("released") or v.get("firstAired") or v.get("air_date") or "").strip(), False)],
-        key=lambda v: (parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)),
-    )
     if best_pb:
         sn, en = best_pb
-        already_watched = is_item_watched_in_trakt(cfg, resolved_base or clean_mid, clean_imdb, clean_tmdb, title, True, sn, en, watched_sets=watched_sets, db_obj=db_obj)
-        if not already_watched:
-            matched = next((v for v in vids if parse_int_safe(v.get("season"), 0) == sn and parse_int_safe(v.get("episode"), 0) == en), {})
-            ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
-            raw_t = str(matched.get("title") or matched.get("name") or f"Episodio {en}").strip()
-            return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(matched) or default_dur
+        matched = next((v for v in vids if parse_int_safe(v.get("season"), 0) == sn and parse_int_safe(v.get("episode"), 0) == en), {})
+        ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
+        raw_t = str(matched.get("title") or matched.get("name") or f"Episodio {en}").strip()
+        return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(matched) or default_dur
 
     for v in vids:
         sn, en = parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)
-        wf = is_item_watched_in_trakt(cfg, resolved_base or clean_mid, clean_imdb, clean_tmdb, title, True, sn, en, watched_sets=watched_sets, db_obj=db_obj)
-        if not wf:
+        if (sn, en) not in watched_pairs:
             ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
             raw_t = str(v.get("title") or v.get("name") or f"Episodio {en}").strip()
             return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(v) or default_dur
