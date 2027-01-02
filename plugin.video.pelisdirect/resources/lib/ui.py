@@ -86,6 +86,7 @@ _LIST_CACHE = {}
 _LIST_CACHE_LOCK = threading.Lock()
 LIST_CACHE_TTL = 600.0
 SEARCH_GENRE_PAGE_SIZE = 25
+_RE_NEEDS_PLOT_SANITIZE = re.compile(r"<[^>]+>|\\r|\\n|\n{2,}")
 
 _TMDB_GENRE_IDS = {
     "acción": 28, "accion": 28, "action": 28,
@@ -402,16 +403,32 @@ def _dedupe_metas(metas):
 
 
 def apply_episode_counts_to_listitem(list_item, watched_count=0, total_count=0):
-    w, t = int(watched_count or 0), int(total_count or 0)
+    w = int(watched_count or 0)
+    t = int(total_count or 0)
     if t <= 0 and w <= 0:
         return
-    eff_total = max(t, w)
-    props = {"TotalEpisodes": str(eff_total), "WatchedEpisodes": str(w), "UnWatchedEpisodes": str(max(0, eff_total - w))}
+    eff_total = t if t >= w else w
+    unwatched = eff_total - w
+    if unwatched < 0:
+        unwatched = 0
+    props = {
+        "TotalEpisodes": str(eff_total),
+        "WatchedEpisodes": str(w),
+        "UnWatchedEpisodes": str(unwatched),
+    }
     if w > 0 and eff_total > 0 and w >= eff_total:
-        props.update({"PlayCount": "1", "Overlay": "5"})
+        props["PlayCount"] = "1"
+        props["Overlay"] = "5"
     elif w > 0:
-        pct = max(1, min(99, int(round((w / float(eff_total)) * 100.0))))
-        props.update({"PercentPlayed": str(pct), "percentplayed": str(pct), "IsResumable": "true"})
+        pct = int(round((w / float(eff_total)) * 100.0))
+        if pct < 1:
+            pct = 1
+        elif pct > 99:
+            pct = 99
+        pct_str = str(pct)
+        props["PercentPlayed"] = pct_str
+        props["percentplayed"] = pct_str
+        props["IsResumable"] = "true"
         try:
             list_item.getVideoInfoTag().setProgressPercentage(float(pct))
         except Exception:
@@ -444,11 +461,16 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         return
     t_info = tmdb_info if isinstance(tmdb_info, dict) else {}
     title = str(t_info.get("title_es") or meta_obj.get("name") or meta_obj.get("title") or "").strip()
-    plot = sanitize_plot_text(meta_obj.get("description") or meta_obj.get("overview") or t_info.get("overview") or "")
+    raw_plot = t_info.get("overview") or meta_obj.get("description") or meta_obj.get("overview") or ""
+    if raw_plot and _RE_NEEDS_PLOT_SANITIZE.search(str(raw_plot)):
+        plot = sanitize_plot_text(raw_plot)
+    else:
+        plot = str(raw_plot).strip()
+
     year_val = int(t_info.get("year") or 0) or extract_year_value(meta_obj)
     rating_val = float(t_info.get("rating") or 0.0) or extract_rating_value(meta_obj)
     duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta_obj)
-    genres = meta_obj.get("genres") or meta_obj.get("genre") or t_info.get("genres") or []
+    genres = t_info.get("genres") or meta_obj.get("genres") or meta_obj.get("genre") or []
     clean_genres = [str(g).strip() for g in genres if str(g).strip()] if isinstance(genres, list) else []
 
     label2 = _build_catalog_label2(year_val, duration_sec, rating_val, clean_genres, is_watched, resume_info)
@@ -468,12 +490,14 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
         info_tag.setGenres(clean_genres)
     if duration_sec > 0:
         info_tag.setDuration(duration_sec)
-    if isinstance(resume_info, dict) and TRAKT_PROGRESS_MIN_THRESHOLD <= float(resume_info.get("progress") or 0.0) <= (TRAKT_WATCH_THRESHOLD * 100.0):
-        pct, tot_sec = float(resume_info["progress"]), float(duration_sec or resume_info.get("total_sec") or 5400.0)
+    res_pct = float(resume_info.get("progress") or 0.0) if isinstance(resume_info, dict) else 0.0
+    if resume_info and TRAKT_PROGRESS_MIN_THRESHOLD <= res_pct <= (TRAKT_WATCH_THRESHOLD * 100.0):
+        tot_sec = float(duration_sec or resume_info.get("total_sec") or 5400.0)
+        pct_str = str(int(round(res_pct)))
         try:
-            info_tag.setResumePoint((pct / 100.0) * tot_sec if tot_sec > 0 else float(resume_info.get("resume_sec") or 0.0), tot_sec)
-            info_tag.setProgressPercentage(pct)
-            list_item.setProperties({"PercentPlayed": str(int(round(pct))), "percentplayed": str(int(round(pct))), "IsResumable": "true"})
+            info_tag.setResumePoint((res_pct / 100.0) * tot_sec if tot_sec > 0 else float(resume_info.get("resume_sec") or 0.0), tot_sec)
+            info_tag.setProgressPercentage(res_pct)
+            list_item.setProperties({"PercentPlayed": pct_str, "percentplayed": pct_str, "IsResumable": "true"})
         except Exception:
             pass
     elif is_watched:
@@ -485,13 +509,14 @@ def apply_meta_artwork_and_info(list_item, meta_obj, default_mediatype="movie", 
     info_tag.setMediaType(default_mediatype)
     tmdb_id = extract_tmdb_id(meta_obj) or str(t_info.get("tmdb_id") or "").strip()
     imdb_id = extract_imdb_id(meta_obj) or str(t_info.get("imdb_id") or "").strip()
-    uids = {k: v for k, v in (("tmdb", tmdb_id), ("imdb", imdb_id)) if v}
-    if uids:
+    if tmdb_id or imdb_id:
+        uids = {k: v for k, v in (("tmdb", tmdb_id), ("imdb", imdb_id)) if v}
         info_tag.setUniqueIDs(uids, "tmdb" if tmdb_id else "imdb")
     poster = str(t_info.get("poster") or meta_obj.get("poster") or "").strip()
     background = str(t_info.get("background") or meta_obj.get("background") or meta_obj.get("fanart") or "").strip()
     resolved_logo = str(clearlogo_url or t_info.get("clearlogo") or meta_obj.get("logo") or meta_obj.get("clearlogo") or "").strip()
-    art = build_art_dict(poster=poster, background=background, clearlogo=resolved_logo, thumb=str(meta_obj.get("thumbnail") or poster or background).strip())
+    thumb = str(meta_obj.get("thumbnail") or poster or background).strip()
+    art = build_art_dict(poster=poster, background=background, clearlogo=resolved_logo, thumb=thumb)
     if art:
         list_item.setArt(art)
 
@@ -729,7 +754,6 @@ def _resolve_trakt_item_state(
     titles_to_check = _dedupe_preserve_order((orig_title, base_title))
     if is_series:
         show_watched_eps = 0
-        # 1) Primero comprobar por IDs canónicos con salida temprana
         for cid in ids_to_check:
             cache_k = (cid, imdb_id, tmdb_id, "")
             if watched_cache is not None and cache_k in watched_cache:
@@ -747,7 +771,6 @@ def _resolve_trakt_item_state(
             if show_watched_eps > 0 and cid in (imdb_id, f"tmdb:{tmdb_id}" if tmdb_id else ""):
                 break
 
-        # 2) Solo si no hubo conteo por ID, probar respaldo por título
         if show_watched_eps == 0:
             anchor_id = imdb_id or canonical_id or item_id
             for t_val in titles_to_check:
@@ -1125,10 +1148,14 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     art_acc = 0.0
     url_acc = 0.0
     count = 0
+    row_state_cache = {}
     for idx, meta in enumerate(limited_metas):
-        if not isinstance(meta, dict) or not str(meta.get("id") or "").strip():
+        if not isinstance(meta, dict):
             continue
-        item_id, item_type = str(meta.get("id") or "").strip(), str(meta.get("type") or default_type).strip().lower()
+        item_id = str(meta.get("id") or "").strip()
+        if not item_id:
+            continue
+        item_type = str(meta.get("type") or default_type).strip().lower()
         t_info = tmdb_by_idx.get(idx) if isinstance(tmdb_by_idx.get(idx), dict) else {}
         tmdb_id = extract_tmdb_id(meta) or str(t_info.get("tmdb_id") or "").strip()
         imdb_id = extract_imdb_id(meta) or str(t_info.get("imdb_id") or "").strip()
@@ -1142,33 +1169,54 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         clearlogo_url = str(t_info.get("clearlogo") or "").strip()
         duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
+        state_key = (is_series, imdb_id or (f"tmdb:{tmdb_id}" if tmdb_id else canonical_id))
         t_tk = time.perf_counter()
-        watched_flag, resume_info, show_watched_eps, show_total_eps, has_series_pb = False, None, 0, 0, False
+        cached_state = row_state_cache.get(state_key)
+        if cached_state is not None:
+            watched_flag, resume_info, show_watched_eps, has_series_pb = cached_state
+        else:
+            watched_flag, resume_info, show_watched_eps, has_series_pb = False, None, 0, False
+            if is_series:
+                _, _, show_watched_eps, _ = _resolve_trakt_item_state(
+                    cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
+                    True, duration_sec, pb_map, has_trakt, watched_sets, db_obj, watched_cache, wc_stats,
+                )
+                prefixes = _dedupe_preserve_order((
+                    f"{imdb_id}:" if imdb_id else "",
+                    f"tmdb:{tmdb_id}:" if tmdb_id else "",
+                    f"{canonical_id}:" if canonical_id else "",
+                    f"{item_id}:" if item_id else "",
+                ))
+                if ep_pairs_by_prefix:
+                    matched_pairs = set()
+                    for p in prefixes:
+                        ep_set = ep_pairs_by_prefix.get(p)
+                        if ep_set:
+                            matched_pairs.update(ep_set)
+                    if matched_pairs and len(matched_pairs) > show_watched_eps:
+                        show_watched_eps = len(matched_pairs)
+                if has_trakt and pb_prefixes:
+                    has_series_pb = any(p in pb_prefixes for p in prefixes)
+            else:
+                watched_flag, resume_info, _, _ = _resolve_trakt_item_state(
+                    cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
+                    False, duration_sec, pb_map, has_trakt, watched_sets, db_obj, watched_cache, wc_stats,
+                )
+            row_state_cache[state_key] = (watched_flag, resume_info, show_watched_eps, has_series_pb)
+
+        show_total_eps = 0
         if is_series:
             seasons_m = t_info.get("seasons_meta") if isinstance(t_info.get("seasons_meta"), dict) else {}
-            pos_seasons = [(parse_int_safe(k_s, -1), v) for k_s, v in seasons_m.items() if parse_int_safe(k_s, -1) > 0 and isinstance(v, dict)]
-            show_total_eps = sum(parse_int_safe(v.get("episode_count"), 0) for _, v in pos_seasons) if pos_seasons else (parse_int_safe((seasons_m.get("0") or {}).get("episode_count"), 0) if isinstance(seasons_m.get("0"), dict) else 0)
-            _, _, show_watched_eps, _ = _resolve_trakt_item_state(
-                cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
-                True, duration_sec, pb_map, has_trakt, watched_sets, db_obj, watched_cache, wc_stats,
-            )
-            if ep_pairs_by_prefix:
-                prefixes = _dedupe_preserve_order((f"{imdb_id}:", f"tmdb:{tmdb_id}:", f"{canonical_id}:", f"{item_id}:"))
-                matched_pairs = set()
-                for p in prefixes:
-                    if p in ep_pairs_by_prefix:
-                        matched_pairs.update(ep_pairs_by_prefix[p])
-                if matched_pairs:
-                    show_watched_eps = max(show_watched_eps, len(matched_pairs))
-            if has_trakt and pb_prefixes:
-                prefixes = _dedupe_preserve_order((f"{imdb_id}:", f"tmdb:{tmdb_id}:", f"{canonical_id}:", f"{item_id}:"))
-                has_series_pb = any(p in pb_prefixes for p in prefixes)
-            watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
-        else:
-            watched_flag, resume_info, _, _ = _resolve_trakt_item_state(
-                cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
-                False, duration_sec, pb_map, has_trakt, watched_sets, db_obj, watched_cache, wc_stats,
-            )
+            if seasons_m:
+                pos_total = 0
+                for k_s, v in seasons_m.items():
+                    if isinstance(v, dict) and parse_int_safe(k_s, -1) > 0:
+                        pos_total += parse_int_safe(v.get("episode_count"), 0)
+                if pos_total > 0:
+                    show_total_eps = pos_total
+                elif isinstance(seasons_m.get("0"), dict):
+                    show_total_eps = parse_int_safe(seasons_m["0"].get("episode_count"), 0)
+            watched_flag = bool(show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
         trakt_acc += time.perf_counter() - t_tk
 
         t_art = time.perf_counter()
