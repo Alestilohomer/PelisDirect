@@ -168,7 +168,6 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
         return
     if xbmc.getCondVisibility("Window.IsVisible(fullscreenvideo)"):
         return
-    seasons_url = _build_seasons_url(addon_url, source, meta_type, series_id, pelis_base_id, title, poster, background, clearlogo)
     episodes_url = build_plugin_url(addon_url, {
         "action": "episodes",
         "source": source or "pelis",
@@ -188,10 +187,10 @@ def _return_to_season_episodes(addon_url, source, meta_type, series_id, pelis_ba
     if "action=episodes" in cur_folder:
         return
     try:
-        if "action=seasons" not in cur_folder:
-            xbmc.executebuiltin(f"ActivateWindow(Videos,{seasons_url},return)")
-            xbmc.sleep(350)
-        xbmc.executebuiltin(f"Container.Update({episodes_url})")
+        if "action=seasons" in cur_folder:
+            xbmc.executebuiltin(f"Container.Update({episodes_url})")
+        else:
+            xbmc.executebuiltin(f"ActivateWindow(Videos,{episodes_url},return)")
     except Exception:
         pass
 
@@ -340,7 +339,7 @@ def get_catalog_extra_info(cat_def):
 
 
 def find_search_catalog_id(manifest, section):
-    for cat in (manifest.get("catalogs") if isinstance(manifest.get("catalogs"), list) else []):
+    for cat in (manifest.get("catalogs") or []):
         if isinstance(cat, dict) and normalize_section_type(cat.get("type")) == section:
             if any(isinstance(ex, dict) and str(ex.get("name") or "").strip() == "search" for ex in (cat.get("extra") or [])):
                 cid = str(cat.get("id") or "").strip()
@@ -1539,6 +1538,16 @@ def list_series_seasons(handle, addon_url, cfg, params):
                 continue
             for t_chk in (orig_show_title, series_title_es):
                 s_watched_cnt = max(s_watched_cnt, get_season_watched_count(cfg, sid_chk, imdb_id, tmdb_id, t_chk, s_num, watched_sets, db_obj))
+        ep_nums_in_season = {parse_int_safe(v.get("episode"), 0) for v in videos if isinstance(v, dict) and parse_int_safe(v.get("season"), -1) == s_num and parse_int_safe(v.get("episode"), 0) > 0}
+        if ep_nums_in_season:
+            watched_from_eps = sum(
+                1 for en in ep_nums_in_season
+                if (
+                    is_item_watched_in_trakt(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, orig_show_title, True, s_num, en, watched_sets=watched_sets, db_obj=db_obj)
+                    or is_item_watched_in_trakt(cfg, pelis_base_id or series_id, imdb_id, tmdb_id, series_title_es, True, s_num, en, watched_sets=watched_sets, db_obj=db_obj)
+                )
+            )
+            s_watched_cnt = max(s_watched_cnt, watched_from_eps)
         ratio_lbl = f"{s_watched_cnt}/{ep_total}" if ep_total > 0 else f"{s_watched_cnt}/?"
         li = xbmcgui.ListItem(label=f"Temporada {s_num}" if s_num > 0 else "Especiales / Temporada 0", label2=air_date or ratio_lbl)
         li.setProperty("SeasonAirDate", air_date)
