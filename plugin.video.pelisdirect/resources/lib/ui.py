@@ -1034,12 +1034,19 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     t_r0 = time.time()
     deduped = _dedupe_metas(metas)
     limited_metas = deduped[:limit] if (isinstance(limit, int) and limit > 0) else deduped
+
+    t_tmdb0 = time.time()
     tmdb_by_idx = enrich_metas_with_tmdb(limited_metas, default_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
+    tmdb_ms = int((time.time() - t_tmdb0) * 1000)
+
+    t_trakt0 = time.time()
     has_trakt = bool(get_trakt_access_token(cfg, False))
     db_obj = load_trakt_db_disk(force_reload=(from_progress or is_widget)) if has_trakt else {}
     watched_sets = get_trakt_watched_sets(cfg, False) if has_trakt else {"movie_imdb": set(), "movie_tmdb": set(), "show_watched": {}, "season_watched": {}, "episodes": set()}
     pb_map = (db_obj.get("playback") or {}) if has_trakt else {}
+    trakt_read_ms = int((time.time() - t_trakt0) * 1000)
 
+    t_loop0 = time.time()
     count = 0
     for idx, meta in enumerate(limited_metas):
         if not isinstance(meta, dict) or not str(meta.get("id") or "").strip():
@@ -1106,7 +1113,9 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                 "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url,
             }), li, isFolder=False)
         count += 1
-    diag(f"render_metas_directory source={source} from_progress={from_progress} rendered={count} next_ep_tasks=0 en {int((time.time()-t_r0)*1000)} ms")
+    li_loop_ms = int((time.time() - t_loop0) * 1000)
+    total_ms = int((time.time() - t_r0) * 1000)
+    diag(f"render_metas_directory source={source} from_progress={from_progress} rendered={count} next_ep_tasks=0 tmdb={tmdb_ms}ms trakt_read={trakt_read_ms}ms li_loop={li_loop_ms}ms total={total_ms}ms")
     return count
 
 
@@ -1206,6 +1215,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         }
         for _, _, _, sid, title, year, tmdb_num, imdb_val, t_sum in page_rows
     ]
+    diag(f"trakt_progress_prep rows={len(ordered_rows)} tmdb_sum_ms={int((time.time()-t0)*1000)}")
     render_metas_directory(handle, addon_url, cfg, metas, "series", "pelis", limit=PAGE_SIZE, from_progress=True, smart_resume=is_widget, is_widget=is_widget)
     if (offset + PAGE_SIZE) < len(ordered_rows):
         _add_next_page_item(
@@ -1381,6 +1391,7 @@ def list_catalog_items(handle, addon_url, cfg, params):
     render_source = "pelis" if is_extra else source
     use_smart_resume = is_widget and (media_type in ("series", "tv", "anime"))
     page_metas = metas if supports_skip else metas[current_skip:current_skip + PAGE_SIZE]
+    diag(f"catalog_prep source={source} id={catalog_id} metas={len(metas)} sort_recent={int(sort_recent)}")
     rendered_count = render_metas_directory(handle, addon_url, cfg, page_metas, media_type, render_source, limit=PAGE_SIZE, smart_resume=use_smart_resume, is_widget=is_widget)
     next_skip = (current_skip + rendered_count) if supports_skip else (current_skip + PAGE_SIZE)
     if (supports_skip and rendered_count >= PAGE_SIZE) or ((not supports_skip) and (current_skip + PAGE_SIZE) < len(metas)):
@@ -1957,7 +1968,6 @@ def play_media(handle, addon_url, cfg, params):
     season, episode = clean_val(params.get("season")), clean_val(params.get("episode"))
     dur_param = clean_val(params.get("duration_sec"))
 
-    # Resolución perezosa del siguiente episodio al pulsar la serie desde cualquier widget
     if smart_play and not (parse_int_safe(season, 0) > 0 and parse_int_safe(episode, 0) > 0):
         db_obj = load_trakt_db_disk(force_reload=True) if get_trakt_access_token(cfg, False) else {}
         watched_sets = get_trakt_watched_sets(cfg, False) if get_trakt_access_token(cfg, False) else None
