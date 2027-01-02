@@ -1071,6 +1071,9 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     trakt_read_ms = int((time.time() - t_trakt0) * 1000)
 
     t_loop0 = time.time()
+    trakt_acc = 0.0
+    art_acc = 0.0
+    url_acc = 0.0
     count = 0
     for idx, meta in enumerate(limited_metas):
         if not isinstance(meta, dict) or not str(meta.get("id") or "").strip():
@@ -1089,6 +1092,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         clearlogo_url = str(t_info.get("clearlogo") or "").strip()
         duration_sec = int(t_info.get("runtime_sec") or 0) or extract_duration_seconds(meta)
 
+        t_tk = time.perf_counter()
         watched_flag, resume_info, show_watched_eps, show_total_eps, has_series_pb = False, None, 0, 0, False
         if is_series:
             seasons_m = t_info.get("seasons_meta") if isinstance(t_info.get("seasons_meta"), dict) else {}
@@ -1109,11 +1113,17 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
             watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
         else:
             watched_flag, resume_info, _, _ = _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title, False, duration_sec, pb_map, has_trakt, watched_sets, db_obj)
+        trakt_acc += time.perf_counter() - t_tk
 
+        t_art = time.perf_counter()
         li = xbmcgui.ListItem(label=base_title)
         apply_meta_artwork_and_info(li, meta, "tvshow" if is_series else "movie", clearlogo_url, watched_flag, resume_info, t_info)
         if is_series:
             apply_episode_counts_to_listitem(li, show_watched_eps, show_total_eps)
+        art_acc += time.perf_counter() - t_art
+
+        t_url = time.perf_counter()
+        if is_series:
             add_trakt_context_menu(addon_url, li, imdb_id or canonical_id, "series", base_title)
             has_series_progress = (show_watched_eps > 0 or has_series_pb)
             want_smart_play = (from_progress or (is_widget and smart_resume and has_series_progress and not watched_flag))
@@ -1131,6 +1141,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                     "return_to_season": "1",
                     "from_widget": "1" if is_widget else "0",
                 }), li, isFolder=False)
+                url_acc += time.perf_counter() - t_url
                 count += 1
                 continue
             xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {
@@ -1147,10 +1158,16 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                 "duration_sec": str(duration_sec) if duration_sec > 0 else "",
                 "poster": poster_url, "background": bg_url, "clearlogo": clearlogo_url,
             }), li, isFolder=False)
+        url_acc += time.perf_counter() - t_url
         count += 1
     li_loop_ms = int((time.time() - t_loop0) * 1000)
     total_ms = int((time.time() - t_r0) * 1000)
-    diag(f"render_metas_directory source={source} from_progress={from_progress} rendered={count} next_ep_tasks=0 tmdb={tmdb_ms}ms trakt_read={trakt_read_ms}ms li_loop={li_loop_ms}ms total={total_ms}ms")
+    diag(
+        f"render_metas_directory source={source} from_progress={from_progress} rendered={count} "
+        f"next_ep_tasks=0 tmdb={tmdb_ms}ms trakt_read={trakt_read_ms}ms "
+        f"li_loop={li_loop_ms}ms(trakt={int(trakt_acc*1000)}ms,art={int(art_acc*1000)}ms,url={int(url_acc*1000)}ms) "
+        f"total={total_ms}ms"
+    )
     return count
 
 
@@ -1202,24 +1219,36 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         activity_ts = _get_show_latest_activity_ts(last_watched_ts, pb_map, imdb_val, tmdb_num, sid)
         candidates.append((activity_ts, last_watched_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt))
 
+    cutoff_30d = time.time() - (30 * 86400)
+    prelim_rows = []
+    for activity_ts, last_watched_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt in candidates:
+        completed = parse_int_safe((prog_rec or {}).get("completed"), 0)
+        aired = parse_int_safe((prog_rec or {}).get("aired"), 0)
+        if not has_own_pb and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0 and not prog_rec)):
+            continue
+        group = 0 if activity_ts >= cutoff_30d else 1
+        prelim_rows.append((group, -activity_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt, activity_ts))
+
+    prelim_rows.sort(key=lambda r: (r[0], r[1], r[2].lower()))
+    page_candidates = prelim_rows[offset:offset + PAGE_SIZE]
+
+    t_sum0 = time.time()
     summaries = fetch_tmdb_summaries_parallel(
-        [(r[5], True, r[6]) for r in candidates if r[5] or r[6]],
+        [(r[5], True, r[6]) for r in page_candidates if r[5] or r[6]],
         sanitize_plot_fn=sanitize_plot_text,
         is_aired_fn=is_aired_date,
         parse_int_fn=parse_int_safe,
     )
+    sum_ms = int((time.time() - t_sum0) * 1000)
 
-    cutoff_30d = time.time() - (30 * 86400)
     ordered_rows = []
-    for activity_ts, last_watched_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt in candidates:
+    for group_pre, _, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt, activity_ts in page_candidates:
         t_sum = summaries.get((tmdb_num or imdb_val, True), {}) if (tmdb_num or imdb_val) else {}
         has_new_season = _has_unwatched_aired_season(prog_rec, t_sum)
-
         completed = parse_int_safe((prog_rec or {}).get("completed"), 0)
         aired = parse_int_safe((prog_rec or {}).get("aired"), 0)
         if not has_own_pb and not has_new_season and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0)):
             continue
-
         if activity_ts >= cutoff_30d:
             group, secondary = 0, activity_ts
         elif _is_returning_series_meta(None, t_sum) or has_new_season:
@@ -1231,7 +1260,6 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         ordered_rows.append((group, -secondary, -activity_ts, sid, title, year, tmdb_num, imdb_val, t_sum))
 
     ordered_rows.sort(key=lambda r: (r[0], r[1], r[2], r[3].lower()))
-    page_rows = ordered_rows[offset:offset + PAGE_SIZE]
     metas = [
         {
             "id": sid,
@@ -1248,11 +1276,11 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
             "runtime": t_sum.get("runtime") or "",
             "imdbRating": t_sum.get("rating") or "",
         }
-        for _, _, _, sid, title, year, tmdb_num, imdb_val, t_sum in page_rows
+        for _, _, _, sid, title, year, tmdb_num, imdb_val, t_sum in ordered_rows
     ]
-    diag(f"trakt_progress_prep rows={len(ordered_rows)} tmdb_sum_ms={int((time.time()-t0)*1000)}")
+    diag(f"trakt_progress_prep total_cand={len(candidates)} page_rows={len(page_candidates)} tmdb_sum_ms={sum_ms}")
     render_metas_directory(handle, addon_url, cfg, metas, "series", "pelis", limit=PAGE_SIZE, from_progress=True, smart_resume=is_widget, is_widget=is_widget)
-    if (offset + PAGE_SIZE) < len(ordered_rows):
+    if (offset + PAGE_SIZE) < len(prelim_rows):
         _add_next_page_item(
             handle,
             build_plugin_url(addon_url, {"action": "trakt_progress", "offset": str(offset + PAGE_SIZE)}),
@@ -1260,7 +1288,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         )
     xbmcplugin.setContent(handle, "tvshows")
     close_handle(handle, succeeded=True, cache_to_disc=False)
-    diag(f"trakt_progress offset={offset} total_rows={len(ordered_rows)} en {int((time.time()-t0)*1000)} ms")
+    diag(f"trakt_progress offset={offset} total_rows={len(prelim_rows)} en {int((time.time()-t0)*1000)} ms")
 
 
 def list_trakt_watchlist(handle, addon_url, cfg, params):
