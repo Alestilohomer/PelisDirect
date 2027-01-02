@@ -1320,6 +1320,9 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         watched_cnt = max([completed] + [parse_int_safe(sw.get(k), 0) for k in keys])
         has_own_pb = has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid)
 
+        if not has_own_pb and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0 and not prog_rec)):
+            continue
+
         last_watched_ts = _parse_iso_timestamp_safe(str(entry.get("last_watched_at") or "").strip())
         activity_ts = _get_show_latest_activity_ts(last_watched_ts, pb_map, imdb_val, tmdb_num, sid)
         candidates.append((activity_ts, last_watched_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt))
@@ -1343,13 +1346,9 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
     sum_ms = int((time.time() - t_sum0) * 1000)
 
     ordered_rows = []
-    for group_pre, _, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt, activity_ts in page_candidates:
+    for _, _, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt, activity_ts in page_candidates:
         t_sum = summaries.get((tmdb_num or imdb_val, True), {}) if (tmdb_num or imdb_val) else {}
         has_new_season = _has_unwatched_aired_season(prog_rec, t_sum)
-        completed = parse_int_safe((prog_rec or {}).get("completed"), 0)
-        aired = parse_int_safe((prog_rec or {}).get("aired"), 0)
-        if not has_own_pb and not has_new_season and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0 and not prog_rec)):
-            continue
         if activity_ts >= cutoff_30d:
             group, secondary = 0, activity_ts
         elif _is_returning_series_meta(None, t_sum) or has_new_season:
