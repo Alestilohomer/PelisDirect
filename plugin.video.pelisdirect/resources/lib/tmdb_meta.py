@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import threading
 import time
@@ -18,12 +19,27 @@ except Exception:
 
 ARTWORK_SCHEMA_VER = 2
 _ARTWORK_CACHE_MEM = None
+_ARTWORK_CACHE_MTIME = -1.0
 _ARTWORK_CACHE_LOCK = threading.RLock()
+_BRIDGED_IN_PROC = set()
+
+
+def _get_artwork_mtime_safe():
+    try:
+        if ARTWORK_CACHE_PATH and os.path.exists(ARTWORK_CACHE_PATH):
+            return os.path.getmtime(ARTWORK_CACHE_PATH)
+    except Exception:
+        pass
+    return 0.0
 
 
 def _safe_record_bridge(imdb_id="", tmdb_id="", title="", is_series=False):
     if not _HAS_ID_GRAPH or not callable(_record_id_bridge):
         return
+    key = (str(imdb_id or "").strip(), str(tmdb_id or "").strip(), bool(is_series))
+    if not key[0] or not key[1] or key in _BRIDGED_IN_PROC:
+        return
+    _BRIDGED_IN_PROC.add(key)
     try:
         _record_id_bridge(imdb_id=imdb_id, tmdb_id=tmdb_id, title=title, is_series=is_series)
     except Exception:
@@ -31,27 +47,35 @@ def _safe_record_bridge(imdb_id="", tmdb_id="", title="", is_series=False):
 
 
 def load_artwork_cache(force_reload=False):
-    global _ARTWORK_CACHE_MEM
+    global _ARTWORK_CACHE_MEM, _ARTWORK_CACHE_MTIME
     with _ARTWORK_CACHE_LOCK:
-        if not force_reload and isinstance(_ARTWORK_CACHE_MEM, dict):
+        mtime = _get_artwork_mtime_safe()
+        if (
+            not force_reload
+            and isinstance(_ARTWORK_CACHE_MEM, dict)
+            and mtime == _ARTWORK_CACHE_MTIME
+        ):
             return _ARTWORK_CACHE_MEM
         try:
             with open(ARTWORK_CACHE_PATH, "r", encoding="utf-8") as f:
-                data = json.loads(f.read())
+                data = json.load(f)
             if isinstance(data, dict):
                 _ARTWORK_CACHE_MEM = data
+                _ARTWORK_CACHE_MTIME = mtime
                 return _ARTWORK_CACHE_MEM
         except Exception:
             pass
         _ARTWORK_CACHE_MEM = {}
+        _ARTWORK_CACHE_MTIME = mtime
         return _ARTWORK_CACHE_MEM
 
 
 def save_artwork_cache(cache_dict):
-    global _ARTWORK_CACHE_MEM
+    global _ARTWORK_CACHE_MEM, _ARTWORK_CACHE_MTIME
     with _ARTWORK_CACHE_LOCK:
         _ARTWORK_CACHE_MEM = dict(cache_dict) if isinstance(cache_dict, dict) else {}
         atomic_write_json(ARTWORK_CACHE_PATH, _ARTWORK_CACHE_MEM)
+        _ARTWORK_CACHE_MTIME = _get_artwork_mtime_safe()
 
 
 def extract_tmdb_id(meta_obj):
@@ -359,9 +383,11 @@ def _flush_pending_artwork_updates(pending_updates):
 def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
     if not isinstance(metas, list) or not metas:
         return {}
+    t_load0 = time.perf_counter()
     enriched_by_idx, to_fetch, now, cache_hits = {}, [], time.time(), 0
     with _ARTWORK_CACHE_LOCK:
         cache = load_artwork_cache()
+        load_ms = int((time.perf_counter() - t_load0) * 1000)
         for idx, meta in enumerate(metas):
             if not isinstance(meta, dict):
                 continue
@@ -412,7 +438,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
                 except Exception:
                     pass
         _flush_pending_artwork_updates(pending_updates)
-    diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)}")
+    diag(f"enrich_metas_with_tmdb: total={len(metas)} cache_hits={cache_hits} consultados={len(to_fetch)} load_ms={load_ms}")
     return enriched_by_idx
 
 
