@@ -1552,12 +1552,18 @@ def list_catalog_items(handle, addon_url, cfg, params):
     if cfg.get("show_filter_in_catalogs") and len(genre_options) > 1:
         xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {"action": "catalog", "source": source, "manifest_url": extra_manifest_url, "type": media_type, "id": catalog_id, "pick_genre": "1"}), xbmcgui.ListItem(label=f"Filtrar por género / categoría ({active_genre or 'Todos'})..."), isFolder=True)
     metas = _dedupe_metas((payload or {}).get("metas") or [])
-    if sort_recent and metas:
-        tmdb_tmp = enrich_metas_with_tmdb(metas, media_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
-        metas = [item for _, item in sorted(enumerate(metas), key=lambda p: (_extract_release_sort_key(p[1], tmdb_tmp.get(p[0])), -p[0]), reverse=True)]
     render_source = "pelis" if is_extra else source
     use_smart_resume = is_widget and (media_type in ("series", "tv", "anime"))
     page_metas = metas if supports_skip else metas[current_skip:current_skip + PAGE_SIZE]
+    if sort_recent and page_metas:
+        sort_pool = page_metas if (is_widget and not supports_skip) else metas
+        tmdb_tmp = enrich_metas_with_tmdb(sort_pool, media_type, sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
+        sorted_pool = [item for _, item in sorted(enumerate(sort_pool), key=lambda p: (_extract_release_sort_key(p[1], tmdb_tmp.get(p[0])), -p[0]), reverse=True)]
+        if is_widget and not supports_skip:
+            page_metas = sorted_pool
+        else:
+            metas = sorted_pool
+            page_metas = metas if supports_skip else metas[current_skip:current_skip + PAGE_SIZE]
     diag(f"catalog_prep source={source} id={catalog_id} metas={len(metas)} sort_recent={int(sort_recent)}")
     rendered_count = render_metas_directory(handle, addon_url, cfg, page_metas, media_type, render_source, limit=PAGE_SIZE, smart_resume=use_smart_resume, is_widget=is_widget)
     next_skip = (current_skip + rendered_count) if supports_skip else (current_skip + PAGE_SIZE)
