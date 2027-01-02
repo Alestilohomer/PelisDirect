@@ -23,6 +23,12 @@ _ARTWORK_CACHE_MTIME = -1.0
 _ARTWORK_CACHE_LOCK = threading.RLock()
 _BRIDGED_IN_PROC = set()
 
+_RE_DIGITS = re.compile(r"\b(\d+)\b")
+_RE_TMDB_ID = re.compile(r"(\d+)")
+_RE_POSTER_TMDB = re.compile(r"[?&]tmdb_id=(\d+)")
+_RE_POSTER_IMDB = re.compile(r"[?&]imdb_id=(tt\d+)")
+_RE_YEAR = re.compile(r"\b(19\d{2}|20\d{2})\b")
+
 
 def _get_artwork_mtime_safe():
     try:
@@ -82,14 +88,22 @@ def extract_tmdb_id(meta_obj):
     if not isinstance(meta_obj, dict):
         return ""
     for k in ("moviedb_id", "tmdb_id"):
-        m = re.search(r"\b(\d+)\b", str(meta_obj.get(k) or "").strip())
-        if m:
-            return m.group(1)
+        raw = str(meta_obj.get(k) or "").strip()
+        if raw:
+            m = _RE_DIGITS.search(raw)
+            if m:
+                return m.group(1)
     raw_id = str(meta_obj.get("id") or "").strip()
-    if raw_id.startswith("tmdb:") and raw_id.split(":", 1)[1].split(":", 1)[0].isdigit():
-        return raw_id.split(":", 1)[1].split(":", 1)[0]
-    m_post = re.search(r"[?&]tmdb_id=(\d+)", str(meta_obj.get("poster") or ""))
-    return m_post.group(1) if m_post else ""
+    if raw_id.startswith("tmdb:"):
+        rest = raw_id[5:].split(":", 1)[0]
+        if rest.isdigit():
+            return rest
+    poster = str(meta_obj.get("poster") or "")
+    if "tmdb_id=" in poster:
+        m_post = _RE_POSTER_TMDB.search(poster)
+        if m_post:
+            return m_post.group(1)
+    return ""
 
 
 def extract_imdb_id(meta_obj):
@@ -102,8 +116,12 @@ def extract_imdb_id(meta_obj):
     raw_id = str(meta_obj.get("id") or "").strip()
     if raw_id.startswith("tt"):
         return raw_id.split(":", 1)[0]
-    m_imp = re.search(r"[?&]imdb_id=(tt\d+)", str(meta_obj.get("poster") or ""))
-    return m_imp.group(1) if m_imp else ""
+    poster = str(meta_obj.get("poster") or "")
+    if "imdb_id=" in poster:
+        m_imp = _RE_POSTER_IMDB.search(poster)
+        if m_imp:
+            return m_imp.group(1)
+    return ""
 
 
 def resolve_tmdb_id_from_imdb(imdb_id, is_series=False, pending_updates=None):
@@ -150,7 +168,7 @@ def resolve_tmdb_id_from_imdb(imdb_id, is_series=False, pending_updates=None):
 
 
 def resolve_metadata_from_tmdb_id(tmdb_id, is_series=False):
-    clean_tmdb = re.sub(r"\D", "", str(tmdb_id or ""))
+    clean_tmdb = "".join(ch for ch in str(tmdb_id or "") if ch.isdigit())
     if not clean_tmdb:
         return "", "", ""
     ep_type = "tv" if is_series else "movie"
@@ -245,8 +263,25 @@ def _entry_is_v2_fresh(entry, now_ts):
     )
 
 
+def _entry_to_result_dict(entry):
+    return {
+        "title_es": str(entry.get("title_es") or "").strip(),
+        "overview": str(entry.get("overview") or "").strip(),
+        "clearlogo": str(entry.get("clearlogo") or "").strip(),
+        "poster": str(entry.get("poster") or "").strip(),
+        "background": str(entry.get("background") or "").strip(),
+        "rating": float(entry.get("rating") or 0.0),
+        "year": int(entry.get("year") or 0),
+        "runtime_sec": int(entry.get("runtime_sec") or 0),
+        "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
+        "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
+        "status": str(entry.get("status") or "").strip(),
+        "in_production": bool(entry.get("in_production", False)),
+    }
+
+
 def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None, pending_updates=None, pending_lock=None):
-    clean_id, resolved_from_imdb = re.sub(r"\D", "", str(tmdb_id or "")), False
+    clean_id, resolved_from_imdb = "".join(ch for ch in str(tmdb_id or "") if ch.isdigit()), False
     if not clean_id and imdb_id:
         clean_id = resolve_tmdb_id_from_imdb(imdb_id, is_series, pending_updates=pending_updates)
         resolved_from_imdb = bool(clean_id)
@@ -259,23 +294,10 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
         cache = load_artwork_cache()
         entry = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
         if _entry_is_v2_fresh(entry, now):
-            title_cached = str(entry.get("title_es") or "").strip()
+            res = _entry_to_result_dict(entry)
             if imdb_id:
-                _safe_record_bridge(imdb_id, clean_id, title_cached, bool(is_series))
-            return {
-                "title_es": title_cached,
-                "overview": str(entry.get("overview") or "").strip(),
-                "clearlogo": str(entry.get("clearlogo") or "").strip(),
-                "poster": str(entry.get("poster") or "").strip(),
-                "background": str(entry.get("background") or "").strip(),
-                "rating": float(entry.get("rating") or 0.0),
-                "year": int(entry.get("year") or 0),
-                "runtime_sec": int(entry.get("runtime_sec") or 0),
-                "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
-                "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
-                "status": str(entry.get("status") or "").strip(),
-                "in_production": bool(entry.get("in_production", False)),
-            }, resolved_from_imdb
+                _safe_record_bridge(imdb_id, clean_id, res["title_es"], bool(is_series))
+            return res, resolved_from_imdb
 
     title_es = str(entry.get("title_es") or "").strip()
     overview_es = str(entry.get("overview") or "").strip()
@@ -313,7 +335,7 @@ def fetch_tmdb_full_meta(tmdb_id, is_series=False, imdb_id="", sanitize_plot_fn=
                 bg_url = f"https://image.tmdb.org/t/p/w1280{d_json['backdrop_path']}"
             if float(d_json.get("vote_average") or 0.0) > 0.0:
                 rating_val = round(float(d_json["vote_average"]), 1)
-            m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", str(d_json.get("release_date") or d_json.get("first_air_date") or ""))
+            m_yr = _RE_YEAR.search(str(d_json.get("release_date") or d_json.get("first_air_date") or ""))
             if m_yr:
                 year_val = int(m_yr.group(1))
             parsed_genres = [str(g.get("name") or "").strip() for g in (d_json.get("genres") or []) if isinstance(g, dict) and str(g.get("name") or "").strip()]
@@ -402,23 +424,10 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
             if tmdb_id:
                 entry = cache.get(f"{'tv' if is_series else 'movie'}:{tmdb_id}")
                 if _entry_is_v2_fresh(entry, now):
-                    title_cached = str(entry.get("title_es") or "").strip()
+                    res = _entry_to_result_dict(entry)
                     if imdb_id:
-                        _safe_record_bridge(imdb_id, tmdb_id, title_cached, is_series)
-                    enriched_by_idx[idx] = {
-                        "title_es": title_cached,
-                        "overview": str(entry.get("overview") or "").strip(),
-                        "clearlogo": str(entry.get("clearlogo") or "").strip(),
-                        "poster": str(entry.get("poster") or "").strip(),
-                        "background": str(entry.get("background") or "").strip(),
-                        "rating": float(entry.get("rating") or 0.0),
-                        "year": int(entry.get("year") or 0),
-                        "runtime_sec": int(entry.get("runtime_sec") or 0),
-                        "genres": entry.get("genres") if isinstance(entry.get("genres"), list) else [],
-                        "seasons_meta": entry.get("seasons_meta") if isinstance(entry.get("seasons_meta"), dict) else {},
-                        "status": str(entry.get("status") or "").strip(),
-                        "in_production": bool(entry.get("in_production", False)),
-                    }
+                        _safe_record_bridge(imdb_id, tmdb_id, res["title_es"], is_series)
+                    enriched_by_idx[idx] = res
                     cache_hits += 1
                     continue
             to_fetch.append((idx, tmdb_id, is_series, imdb_id))
@@ -445,7 +454,7 @@ def enrich_metas_with_tmdb(metas, default_type="movie", max_workers=12, sanitize
 def fetch_tmdb_summaries_parallel(items_spec, max_workers=10, sanitize_plot_fn=None, is_aired_fn=None, parse_int_fn=None):
     unique_specs, seen = [], set()
     for tid, ser, iid in items_spec:
-        clean_t = re.sub(r"\D", "", str(tid or ""))
+        clean_t = "".join(ch for ch in str(tid or "") if ch.isdigit())
         clean_i = str(iid or "").strip() if str(iid or "").strip().startswith("tt") else ""
         if clean_t or clean_i:
             key = (clean_t or clean_i, bool(ser), clean_t, clean_i)
