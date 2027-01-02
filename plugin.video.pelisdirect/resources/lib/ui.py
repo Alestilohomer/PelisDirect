@@ -110,6 +110,13 @@ _TMDB_GENRE_IDS = {
 }
 
 
+def _is_widget_context(params=None):
+    p = params or {}
+    explicit_widget = str(p.get("widget") or p.get("from_widget") or "").strip() == "1"
+    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
+    return explicit_widget or (not in_video_nav)
+
+
 def _get_cached_list(key, ttl=LIST_CACHE_TTL):
     now = time.time()
     with _LIST_CACHE_LOCK:
@@ -1114,7 +1121,7 @@ def _fetch_tmdb_genre_slice(section, genre_val, offset, limit=SEARCH_GENRE_PAGE_
     return pool[offset:offset + limit], has_more
 
 
-def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None, from_progress=False, smart_resume=False, is_widget=False):
+def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", source="pelis", limit=None, from_progress=False, smart_resume=False, is_widget=False, force_folders=False):
     t_r0 = time.time()
     deduped = _dedupe_metas(metas)
     limited_metas = deduped[:limit] if (isinstance(limit, int) and limit > 0) else deduped
@@ -1229,8 +1236,8 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
         t_url = time.perf_counter()
         if is_series:
             add_trakt_context_menu(addon_url, li, imdb_id or canonical_id, "series", base_title)
-            has_series_progress = (show_watched_eps > 0 or has_series_pb)
-            want_smart_play = (from_progress or (is_widget and smart_resume and has_series_progress and not watched_flag))
+            unified_smart = (is_widget and not force_folders)
+            want_smart_play = (from_progress or smart_resume or unified_smart) and (not watched_flag)
             if want_smart_play:
                 li.setProperty("IsPlayable", "true")
                 xbmcplugin.addDirectoryItem(handle, build_plugin_url(addon_url, {
@@ -1280,9 +1287,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         return
     t0 = time.time()
     offset = max(0, parse_int_safe((params or {}).get("offset") or "0", 0))
-    explicit_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
-    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
-    is_widget = explicit_widget or (not in_video_nav)
+    is_widget = _is_widget_context(params)
     data = trakt_fetch_paginated("/sync/watched/shows", cfg, {"extended": "noseasons"}, TRAKT_PAGE_LIMIT)
     if not isinstance(data, list):
         close_handle(handle, succeeded=False)
@@ -1315,10 +1320,6 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         watched_cnt = max([completed] + [parse_int_safe(sw.get(k), 0) for k in keys])
         has_own_pb = has_any_show_playback_progress(pb_map, imdb_val, tmdb_num, sid)
 
-        is_completed_no_pb = (not has_own_pb) and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0 and not prog_rec))
-        if is_completed_no_pb:
-            continue
-
         last_watched_ts = _parse_iso_timestamp_safe(str(entry.get("last_watched_at") or "").strip())
         activity_ts = _get_show_latest_activity_ts(last_watched_ts, pb_map, imdb_val, tmdb_num, sid)
         candidates.append((activity_ts, last_watched_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt))
@@ -1326,10 +1327,6 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
     cutoff_30d = time.time() - (30 * 86400)
     prelim_rows = []
     for activity_ts, last_watched_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt in candidates:
-        completed = parse_int_safe((prog_rec or {}).get("completed"), 0)
-        aired = parse_int_safe((prog_rec or {}).get("aired"), 0)
-        if not has_own_pb and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0 and not prog_rec)):
-            continue
         group = 0 if activity_ts >= cutoff_30d else 1
         prelim_rows.append((group, -activity_ts, sid, title, year, tmdb_num, imdb_val, prog_rec, has_own_pb, watched_cnt, activity_ts))
 
@@ -1351,7 +1348,7 @@ def list_trakt_progress(handle, addon_url, cfg, params=None):
         has_new_season = _has_unwatched_aired_season(prog_rec, t_sum)
         completed = parse_int_safe((prog_rec or {}).get("completed"), 0)
         aired = parse_int_safe((prog_rec or {}).get("aired"), 0)
-        if not has_own_pb and not has_new_season and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0)):
+        if not has_own_pb and not has_new_season and ((aired > 0 and completed >= aired) or (aired <= 0 and watched_cnt > 0 and not prog_rec)):
             continue
         if activity_ts >= cutoff_30d:
             group, secondary = 0, activity_ts
@@ -1401,9 +1398,7 @@ def list_trakt_watchlist(handle, addon_url, cfg, params):
     mtype = str(params.get("media_type") or "movies").strip().lower()
     is_series = (mtype if mtype in ("movies", "shows") else "movies") == "shows"
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
-    explicit_widget = str((params or {}).get("widget") or (params or {}).get("from_widget") or "").strip() == "1"
-    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
-    is_widget = explicit_widget or (not in_video_nav)
+    is_widget = _is_widget_context(params)
     data = trakt_request("GET", f"/sync/watchlist/{'shows' if is_series else 'movies'}", cfg, auth_required=True)
     if not isinstance(data, list):
         data = trakt_request("GET", "/sync/watchlist", cfg, {"extended": "full"}, auth_required=True)
@@ -1438,6 +1433,7 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
     section = normalize_section_type(params.get("section"))
     user_slug, list_slug = str(params.get("user_slug") or "").strip(), str(params.get("list_slug") or "").strip()
     offset = max(0, parse_int_safe(params.get("offset") or "0", 0))
+    is_widget = _is_widget_context(params)
     if not user_slug or not list_slug:
         if str(params.get("popular") or "").strip() == "1":
             pop_data = trakt_request("GET", "/lists/popular", cfg, {"limit": "40"}, auth_required=False, notify_missing=False)
@@ -1483,7 +1479,7 @@ def list_trakt_user_lists(handle, addon_url, cfg, params):
     page_rows = raw_rows[offset:offset + PAGE_SIZE]
     summaries = fetch_tmdb_summaries_parallel([(r[4], r[1], r[5]) for r in page_rows if r[4] or r[5]], sanitize_plot_fn=sanitize_plot_text, is_aired_fn=is_aired_date, parse_int_fn=parse_int_safe)
     metas = [{"id": mid, "type": "series" if is_ser else "movie", "name": str(t_sum.get("title_es") or "").strip() or title, "orig_title": title, "tmdb_id": tmdb_num, "imdb_id": imdb_val, "poster": t_sum.get("poster") or "", "background": t_sum.get("background") or "", "description": str(t_sum.get("overview") or t_sum.get("description") or "").strip(), "overview": str(t_sum.get("overview") or t_sum.get("description") or "").strip(), "releaseInfo": year or t_sum.get("year") or "", "runtime": t_sum.get("runtime") or "", "imdbRating": t_sum.get("rating") or ""} for mid, is_ser, title, year, tmdb_num, imdb_val in page_rows for t_sum in [summaries.get((tmdb_num or imdb_val, is_ser), {}) if (tmdb_num or imdb_val) else {}]]
-    render_metas_directory(handle, addon_url, cfg, metas, section, "pelis", limit=PAGE_SIZE)
+    render_metas_directory(handle, addon_url, cfg, metas, section, "pelis", limit=PAGE_SIZE, smart_resume=(is_widget and section == "series"), is_widget=is_widget)
     if (offset + PAGE_SIZE) < len(raw_rows):
         _add_next_page_item(handle, build_plugin_url(addon_url, {"action": "trakt_lists", "user_slug": user_slug, "list_slug": list_slug, "section": section, "offset": str(offset + PAGE_SIZE)}), offset + PAGE_SIZE)
     xbmcplugin.setContent(handle, "tvshows" if section == "series" else "movies")
@@ -1496,9 +1492,7 @@ def list_catalog_items(handle, addon_url, cfg, params):
     source, media_type, catalog_id = str(params.get("source") or "pelis").strip().lower(), str(params.get("type") or "movie").strip(), str(params.get("id") or "").strip()
     genre_val, skip_str, sort_recent = str(params.get("genre") or "").strip(), str(params.get("skip") or "").strip(), str(params.get("sort_recent") or "").strip() == "1"
     force_refresh = str(params.get("refresh") or "").strip() == "1"
-    explicit_widget = str(params.get("widget") or params.get("from_widget") or "").strip() == "1"
-    in_video_nav = bool(xbmc.getCondVisibility("Window.IsActive(MyVideoNav.xml)"))
-    is_widget = explicit_widget or (not in_video_nav)
+    is_widget = _is_widget_context(params)
     current_skip = int(skip_str) if skip_str.isdigit() else 0
 
     if source == "tmdb_genre" and genre_val:
