@@ -736,6 +736,20 @@ def _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig
         for cid in ids_to_check:
             for t_val in titles_to_check:
                 show_watched_eps = max(show_watched_eps, get_show_watched_count(cfg, cid, imdb_id, tmdb_id, t_val, watched_sets, db_obj))
+        # Complementar con conteo real de episodios en watched_sets["episodes"] por tt/tmdb
+        eps_set = (watched_sets or {}).get("episodes") or set()
+        if eps_set:
+            prefixes = ([f"{imdb_id}:"] if imdb_id else []) + ([f"tmdb:{tmdb_id}:"] if tmdb_id else []) + ([f"{canonical_id}:"] if canonical_id else []) + ([f"{item_id}:"] if item_id else [])
+            matched_pairs = set()
+            for ek in eps_set:
+                s_ek = str(ek)
+                for p in prefixes:
+                    if s_ek.startswith(p):
+                        parts = s_ek[len(p):].split(":")
+                        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                            matched_pairs.add((int(parts[0]), int(parts[1])))
+            if matched_pairs:
+                show_watched_eps = max(show_watched_eps, len(matched_pairs))
         has_pb = has_trakt and any(has_any_show_playback_progress(pb_map, imdb_id, tmdb_id, cid) for cid in ids_to_check)
         return False, None, show_watched_eps, has_pb
 
@@ -779,6 +793,14 @@ def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source=
         if is_item_watched_in_trakt(cfg, resolved_base or clean_mid, clean_imdb, clean_tmdb, title, True, sn, en, watched_sets=watched_sets, db_obj=db_obj):
             watched_pairs.add((sn, en))
 
+    # Priorizar el primer episodio no visto en orden cronológico; solo usar playback si está en progreso y no hay anteriores pendientes
+    first_unwatched = None
+    for v in vids:
+        sn, en = parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)
+        if (sn, en) not in watched_pairs:
+            first_unwatched = (sn, en, v)
+            break
+
     best_pb = None
     for k, rec in (pb_map or {}).items():
         if not isinstance(rec, dict):
@@ -793,19 +815,18 @@ def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source=
                 if pair not in watched_pairs and (best_pb is None or pair > best_pb):
                     best_pb = pair
 
-    if best_pb:
+    if best_pb and (first_unwatched is None or best_pb <= (first_unwatched[0], first_unwatched[1])):
         sn, en = best_pb
         matched = next((v for v in vids if parse_int_safe(v.get("season"), 0) == sn and parse_int_safe(v.get("episode"), 0) == en), {})
         ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
         raw_t = str(matched.get("title") or matched.get("name") or f"Episodio {en}").strip()
         return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(matched) or default_dur
 
-    for v in vids:
-        sn, en = parse_int_safe(v.get("season"), 0), parse_int_safe(v.get("episode"), 0)
-        if (sn, en) not in watched_pairs:
-            ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
-            raw_t = str(v.get("title") or v.get("name") or f"Episodio {en}").strip()
-            return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(v) or default_dur
+    if first_unwatched:
+        sn, en, v = first_unwatched
+        ep_id = f"{resolved_base}:{sn}:{en}" if resolved_base.startswith(("tt", "tmdb:")) else f"{clean_mid}:{sn}:{en}"
+        raw_t = str(v.get("title") or v.get("name") or f"Episodio {en}").strip()
+        return sn, en, ep_id, f"{sn}x{en:02d} - {raw_t}", extract_duration_seconds(v) or default_dur
     return None
 
 
