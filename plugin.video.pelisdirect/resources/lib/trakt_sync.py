@@ -21,6 +21,7 @@ from .tmdb_meta import (
 
 try:
     from .id_graph import (
+        GRAPH_PATH as _ID_GRAPH_PATH,
         enqueue_pending_trakt_op, get_bridged_imdb_for_tmdb,
         get_pending_trakt_ops, invalidate_graph_mem, link_and_resolve_canon,
         load_graph, normalize_title_key, record_bridge, save_graph,
@@ -28,6 +29,7 @@ try:
     )
     _HAS_ID_GRAPH = True
 except Exception:
+    _ID_GRAPH_PATH = ""
     _HAS_ID_GRAPH = False
 
 _TRAKT_DB_MEM = None
@@ -42,6 +44,76 @@ _ALIAS_MAP_LOCK = threading.Lock()
 _LAST_CHECK_LOCK = threading.Lock()
 _LAST_ACTIVITY_CHECK_TS = 0.0
 TRAKT_ACTIVITY_COOLDOWN_SEC = 180.0
+
+_SHOW_WATCHED_MEM_CACHE = {}
+_SHOW_WATCHED_MEM_LOCK = threading.Lock()
+_SHOW_WATCHED_MEM_TTL = 120.0
+
+_GRAPH_ALIAS_INDEX_MEM = {"mtime": -1.0, "canon_to_keys": {}, "alias_to_canon": {}}
+_GRAPH_ALIAS_INDEX_LOCK = threading.Lock()
+
+
+def _get_file_mtime_safe(path):
+    try:
+        if path and os.path.exists(path):
+            return os.path.getmtime(path)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _invalidate_show_watched_cache():
+    with _SHOW_WATCHED_MEM_LOCK:
+        _SHOW_WATCHED_MEM_CACHE.clear()
+    with _GRAPH_ALIAS_INDEX_LOCK:
+        _GRAPH_ALIAS_INDEX_MEM["mtime"] = -1.0
+        _GRAPH_ALIAS_INDEX_MEM["canon_to_keys"].clear()
+        _GRAPH_ALIAS_INDEX_MEM["alias_to_canon"].clear()
+
+
+def _get_graph_alias_index_cached():
+    if not _HAS_ID_GRAPH:
+        return {}, {}
+    mtime = _get_file_mtime_safe(_ID_GRAPH_PATH)
+    with _GRAPH_ALIAS_INDEX_LOCK:
+        if _GRAPH_ALIAS_INDEX_MEM["mtime"] == mtime and _GRAPH_ALIAS_INDEX_MEM["canon_to_keys"]:
+            return _GRAPH_ALIAS_INDEX_MEM["canon_to_keys"], _GRAPH_ALIAS_INDEX_MEM["alias_to_canon"]
+    graph = load_graph()
+    alias_to_canon = dict((graph or {}).get("alias_to_canon") or {})
+    canon_to_keys = {}
+    for al, ck in alias_to_canon.items():
+        if not ck:
+            continue
+        bucket = canon_to_keys.setdefault(ck, [])
+        if al.startswith("imdb:"):
+            v = al.split(":", 1)[1]
+            if v and v not in bucket:
+                bucket.append(v)
+        elif al.startswith("tmdb:tv:"):
+            v = f"tmdb:{al.split(':')[-1]}"
+            if v not in bucket:
+                bucket.append(v)
+        elif al.startswith("title:"):
+            if al not in bucket:
+                bucket.append(al)
+    for br_k, br_v in ((graph or {}).get("bridges") or {}).items():
+        if not isinstance(br_v, dict):
+            continue
+        imdb_b = str(br_v.get("imdb") or "").strip()
+        tmdb_b = re.sub(r"\D", "", str(br_v.get("tmdb") or ""))
+        ck = alias_to_canon.get(f"imdb:{imdb_b}") or alias_to_canon.get(f"tmdb:tv:{tmdb_b}") or (f"imdb:{imdb_b}" if imdb_b else "")
+        if not ck:
+            continue
+        bucket = canon_to_keys.setdefault(ck, [])
+        if imdb_b and imdb_b not in bucket:
+            bucket.append(imdb_b)
+        if tmdb_b and f"tmdb:{tmdb_b}" not in bucket:
+            bucket.append(f"tmdb:{tmdb_b}")
+    with _GRAPH_ALIAS_INDEX_LOCK:
+        _GRAPH_ALIAS_INDEX_MEM["mtime"] = mtime
+        _GRAPH_ALIAS_INDEX_MEM["canon_to_keys"] = canon_to_keys
+        _GRAPH_ALIAS_INDEX_MEM["alias_to_canon"] = alias_to_canon
+    return canon_to_keys, alias_to_canon
 
 
 def _clean_val(val):
@@ -232,7 +304,7 @@ def _extract_alias_ids(media_id="", imdb_id="", tmdb_id=""):
     return clean_imdb, clean_tmdb, clean_trakt
 
 
-def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title=""):
+def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="", allow_remote_bridge=False):
     clean_imdb, clean_tmdb, clean_trakt = _extract_alias_ids(media_id, imdb_id, tmdb_id)
     t_key = _normalize_title_key(title)
     keys = []
@@ -246,23 +318,24 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
             keys.append(k)
 
     if _HAS_ID_GRAPH:
-        canon, info = link_and_resolve_canon(media_id, clean_imdb, clean_tmdb, clean_trakt, title, is_series=True, persist=False)
-        if info.get("imdb") and info["imdb"] not in keys:
-            keys.insert(0, info["imdb"])
-        if info.get("tmdb") and f"tmdb:{info['tmdb']}" not in keys:
-            keys.append(f"tmdb:{info['tmdb']}")
-        if canon:
-            graph = load_graph()
-            for al, ck in (graph.get("alias_to_canon") or {}).items():
-                if ck == canon:
-                    if al.startswith("imdb:"):
-                        v = al.split(":", 1)[1]
-                        if v not in keys:
-                            keys.append(v)
-                    elif al.startswith("tmdb:tv:"):
-                        v = f"tmdb:{al.split(':')[-1]}"
-                        if v not in keys:
-                            keys.append(v)
+        canon_to_keys, alias_to_canon = _get_graph_alias_index_cached()
+        matched_canons = []
+        for cand in (
+            f"imdb:{clean_imdb}" if clean_imdb else "",
+            f"tmdb:tv:{clean_tmdb}" if clean_tmdb else "",
+            f"title:{t_key}" if t_key else "",
+        ):
+            ck = alias_to_canon.get(cand)
+            if ck and ck not in matched_canons:
+                matched_canons.append(ck)
+        for ck in matched_canons:
+            for gk in canon_to_keys.get(ck) or ():
+                if gk not in keys:
+                    keys.append(gk)
+        if clean_tmdb and not clean_imdb:
+            bridged_imdb = get_bridged_imdb_for_tmdb(clean_tmdb, True)
+            if bridged_imdb and bridged_imdb not in keys:
+                keys.insert(0, bridged_imdb)
 
     sp = (db or {}).get("shows_progress") or {}
     sw = (db or {}).get("show_watched") or {}
@@ -278,6 +351,9 @@ def _resolve_trakt_alias_keys(db, media_id="", imdb_id="", tmdb_id="", title="")
                 if mk not in keys:
                     keys.append(mk)
             return keys
+
+    if not allow_remote_bridge:
+        return keys
 
     bridge_keys = []
     if clean_tmdb and not clean_imdb:
@@ -353,6 +429,7 @@ def save_trakt_db_disk(db_obj):
             clean.update(db_obj)
         _TRAKT_DB_MEM = clean
         atomic_write_json(TRAKT_DB_PATH, clean)
+    _invalidate_show_watched_cache()
 
 
 def invalidate_trakt_db_mem():
@@ -365,6 +442,7 @@ def invalidate_trakt_db_mem():
         _ALIAS_MAP_MEM.clear()
     with _TRAKT_PAGE_CACHE_LOCK:
         _TRAKT_PAGE_CACHE.clear()
+    _invalidate_show_watched_cache()
     if _HAS_ID_GRAPH:
         invalidate_graph_mem()
 
@@ -849,7 +927,7 @@ def ensure_trakt_db_fresh(cfg, show_progress=False, notify_result=False, force_f
 
 def _get_trakt_show_progress_detail(db, media_id="", imdb_id="", tmdb_id="", title=""):
     sp = ((db or {}).get("shows_progress") or {})
-    for k in _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title):
+    for k in _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title, allow_remote_bridge=False):
         if isinstance(sp.get(k), dict):
             rec = sp[k]
             return {
@@ -886,15 +964,38 @@ def _count_episodes_from_sets_for_show(episodes_set, keys, season=0):
     return len(matched_eps)
 
 
-def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", watched_sets=None, db_obj=None):
+def _compute_show_watched_count_impl(cfg, media_id="", imdb_id="", tmdb_id="", title="", watched_sets=None, db_obj=None):
     watched = watched_sets if isinstance(watched_sets, dict) else get_trakt_watched_sets(cfg, False)
     db = db_obj if isinstance(db_obj, dict) else load_trakt_db_disk()
-    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
+    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title, allow_remote_bridge=False)
     best_w = max([int(watched["show_watched"].get(k) or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, 0)])
     if best_w > 0:
         return best_w
     detail = _get_trakt_show_progress_detail(db, media_id, imdb_id, tmdb_id, title)
     return max(int(detail.get("completed") or 0), len(detail.get("episodes") or set()))
+
+
+def get_show_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", watched_sets=None, db_obj=None):
+    keys = tuple(_build_show_lookup_keys(media_id, imdb_id, tmdb_id, title))
+    if not keys:
+        return 0
+    mtime = _get_file_mtime_safe(TRAKT_DB_PATH)
+    graph_mtime = _get_file_mtime_safe(_ID_GRAPH_PATH) if _HAS_ID_GRAPH else 0.0
+    db_id = id(db_obj) if isinstance(db_obj, dict) else 0
+    cache_key = (keys, mtime, graph_mtime, db_id)
+    now = time.time()
+    with _SHOW_WATCHED_MEM_LOCK:
+        entry = _SHOW_WATCHED_MEM_CACHE.get(cache_key)
+        if entry is not None and (now - entry[0]) < _SHOW_WATCHED_MEM_TTL:
+            return entry[1]
+    val = _compute_show_watched_count_impl(cfg, media_id, imdb_id, tmdb_id, title, watched_sets, db_obj)
+    with _SHOW_WATCHED_MEM_LOCK:
+        if len(_SHOW_WATCHED_MEM_CACHE) > 2048:
+            expired = [k for k, v in _SHOW_WATCHED_MEM_CACHE.items() if (now - v[0]) >= _SHOW_WATCHED_MEM_TTL]
+            for k in expired:
+                _SHOW_WATCHED_MEM_CACHE.pop(k, None)
+        _SHOW_WATCHED_MEM_CACHE[cache_key] = (now, val)
+    return val
 
 
 def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="", season=0, watched_sets=None, db_obj=None):
@@ -903,7 +1004,7 @@ def get_season_watched_count(cfg, media_id="", imdb_id="", tmdb_id="", title="",
         return 0
     watched = watched_sets if isinstance(watched_sets, dict) else get_trakt_watched_sets(cfg, False)
     db = db_obj if isinstance(db_obj, dict) else load_trakt_db_disk()
-    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
+    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title, allow_remote_bridge=False)
     best_cnt = max([int(watched["season_watched"].get(f"{k}:{s_num}") or 0) for k in keys] + [_count_episodes_from_sets_for_show(watched["episodes"], keys, s_num)])
     if best_cnt > 0:
         return best_cnt
@@ -918,7 +1019,7 @@ def is_item_watched_in_trakt(cfg, media_id="", imdb_id="", tmdb_id="", title="",
         return bool((clean_imdb and clean_imdb in watched["movie_imdb"]) or (clean_tmdb and clean_tmdb in watched["movie_tmdb"]))
     s_num, e_num = int(season or 0), int(episode or 0)
     db = db_obj if isinstance(db_obj, dict) else load_trakt_db_disk()
-    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title)
+    keys = _resolve_trakt_alias_keys(db, media_id, imdb_id, tmdb_id, title, allow_remote_bridge=False)
     if s_num > 0 and e_num > 0:
         return any(f"{k}:{s_num}:{e_num}" in watched["episodes"] for k in keys) or (f"{s_num}:{e_num}" in (_get_trakt_show_progress_detail(db, media_id, imdb_id, tmdb_id, title).get("episodes") or set()))
     tot = int(total_episodes or 0)
