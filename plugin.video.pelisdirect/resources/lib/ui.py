@@ -710,14 +710,62 @@ def _add_next_page_item(handle, next_url, next_offset):
     xbmcplugin.addDirectoryItem(handle, next_url, xbmcgui.ListItem(label=f"Página siguiente » ({next_offset + 1}+)"), isFolder=True)
 
 
-def _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title, is_series, duration_sec, pb_map, has_trakt, watched_sets=None, db_obj=None):
-    ids_to_check = [x for x in (imdb_id, canonical_id, item_id) if x]
-    titles_to_check = [t for t in (orig_title, base_title) if t]
+def _dedupe_preserve_order(items):
+    seen, out = set(), []
+    for x in (items or []):
+        s = str(x or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _resolve_trakt_item_state(
+    cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
+    is_series, duration_sec, pb_map, has_trakt, watched_sets=None, db_obj=None,
+    watched_cache=None, stats=None,
+):
+    ids_to_check = _dedupe_preserve_order((imdb_id, f"tmdb:{tmdb_id}" if tmdb_id else "", canonical_id, item_id))
+    titles_to_check = _dedupe_preserve_order((orig_title, base_title))
     if is_series:
         show_watched_eps = 0
+        # 1) Primero comprobar por IDs canónicos con salida temprana
         for cid in ids_to_check:
+            cache_k = (cid, imdb_id, tmdb_id, "")
+            if watched_cache is not None and cache_k in watched_cache:
+                cnt = watched_cache[cache_k]
+                if stats is not None:
+                    stats["hits"] = stats.get("hits", 0) + 1
+            else:
+                cnt = get_show_watched_count(cfg, cid, imdb_id, tmdb_id, "", watched_sets, db_obj)
+                if watched_cache is not None:
+                    watched_cache[cache_k] = cnt
+                if stats is not None:
+                    stats["calls"] = stats.get("calls", 0) + 1
+            if cnt > show_watched_eps:
+                show_watched_eps = cnt
+            if show_watched_eps > 0 and cid in (imdb_id, f"tmdb:{tmdb_id}" if tmdb_id else ""):
+                break
+
+        # 2) Solo si no hubo conteo por ID, probar respaldo por título
+        if show_watched_eps == 0:
+            anchor_id = imdb_id or canonical_id or item_id
             for t_val in titles_to_check:
-                show_watched_eps = max(show_watched_eps, get_show_watched_count(cfg, cid, imdb_id, tmdb_id, t_val, watched_sets, db_obj))
+                cache_k = (anchor_id, imdb_id, tmdb_id, t_val)
+                if watched_cache is not None and cache_k in watched_cache:
+                    cnt = watched_cache[cache_k]
+                    if stats is not None:
+                        stats["hits"] = stats.get("hits", 0) + 1
+                else:
+                    cnt = get_show_watched_count(cfg, anchor_id, imdb_id, tmdb_id, t_val, watched_sets, db_obj)
+                    if watched_cache is not None:
+                        watched_cache[cache_k] = cnt
+                    if stats is not None:
+                        stats["calls"] = stats.get("calls", 0) + 1
+                if cnt > show_watched_eps:
+                    show_watched_eps = cnt
+                    break
+
         has_pb = has_trakt and any(has_any_show_playback_progress(pb_map, imdb_id, tmdb_id, cid) for cid in ids_to_check)
         return False, None, show_watched_eps, has_pb
 
@@ -729,7 +777,7 @@ def _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig
     watched_flag = False
     if not resume_info:
         for cid in ids_to_check:
-            for t_val in titles_to_check:
+            for t_val in (titles_to_check[:1] or [""]):
                 if is_item_watched_in_trakt(cfg, cid, imdb_id, tmdb_id, t_val, False, watched_sets=watched_sets, db_obj=db_obj):
                     watched_flag = True
                     break
@@ -750,7 +798,7 @@ def _build_trakt_episode_index(watched_sets, pb_map):
             prefix = parts[0] + ":"
             ep_pairs_by_prefix.setdefault(prefix, set()).add((int(parts[1]), int(parts[2])))
 
-    pb_prefixes = []
+    pb_prefixes = set()
     for k, rec in (pb_map or {}).items():
         if not isinstance(rec, dict):
             continue
@@ -760,8 +808,8 @@ def _build_trakt_episode_index(watched_sets, pb_map):
         s_k = str(k or "")
         parts = s_k.rsplit(":", 2)
         if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-            pb_prefixes.append(parts[0] + ":")
-    return ep_pairs_by_prefix, tuple(set(pb_prefixes))
+            pb_prefixes.add(parts[0] + ":")
+    return ep_pairs_by_prefix, tuple(pb_prefixes)
 
 
 def _find_next_episode_to_watch(cfg, series_id, imdb_id, tmdb_id, title, source="pelis", meta_type="series", pb_map=None, watched_sets=None, db_obj=None):
@@ -1068,6 +1116,8 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     watched_sets = get_trakt_watched_sets(cfg, False) if has_trakt else {"movie_imdb": set(), "movie_tmdb": set(), "show_watched": {}, "season_watched": {}, "episodes": set()}
     pb_map = (db_obj.get("playback") or {}) if has_trakt else {}
     ep_pairs_by_prefix, pb_prefixes = _build_trakt_episode_index(watched_sets, pb_map) if has_trakt else ({}, ())
+    watched_cache = {}
+    wc_stats = {"calls": 0, "hits": 0}
     trakt_read_ms = int((time.time() - t_trakt0) * 1000)
 
     t_loop0 = time.time()
@@ -1098,9 +1148,12 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
             seasons_m = t_info.get("seasons_meta") if isinstance(t_info.get("seasons_meta"), dict) else {}
             pos_seasons = [(parse_int_safe(k_s, -1), v) for k_s, v in seasons_m.items() if parse_int_safe(k_s, -1) > 0 and isinstance(v, dict)]
             show_total_eps = sum(parse_int_safe(v.get("episode_count"), 0) for _, v in pos_seasons) if pos_seasons else (parse_int_safe((seasons_m.get("0") or {}).get("episode_count"), 0) if isinstance(seasons_m.get("0"), dict) else 0)
-            _, _, show_watched_eps, _ = _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title, True, duration_sec, pb_map, has_trakt, watched_sets, db_obj)
+            _, _, show_watched_eps, _ = _resolve_trakt_item_state(
+                cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
+                True, duration_sec, pb_map, has_trakt, watched_sets, db_obj, watched_cache, wc_stats,
+            )
             if ep_pairs_by_prefix:
-                prefixes = ([f"{imdb_id}:"] if imdb_id else []) + ([f"tmdb:{tmdb_id}:"] if tmdb_id else []) + ([f"{canonical_id}:"] if canonical_id else []) + ([f"{item_id}:"] if item_id else [])
+                prefixes = _dedupe_preserve_order((f"{imdb_id}:", f"tmdb:{tmdb_id}:", f"{canonical_id}:", f"{item_id}:"))
                 matched_pairs = set()
                 for p in prefixes:
                     if p in ep_pairs_by_prefix:
@@ -1108,11 +1161,14 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
                 if matched_pairs:
                     show_watched_eps = max(show_watched_eps, len(matched_pairs))
             if has_trakt and pb_prefixes:
-                prefixes = ([f"{imdb_id}:"] if imdb_id else []) + ([f"tmdb:{tmdb_id}:"] if tmdb_id else []) + ([f"{canonical_id}:"] if canonical_id else []) + ([f"{item_id}:"] if item_id else [])
+                prefixes = _dedupe_preserve_order((f"{imdb_id}:", f"tmdb:{tmdb_id}:", f"{canonical_id}:", f"{item_id}:"))
                 has_series_pb = any(p in pb_prefixes for p in prefixes)
             watched_flag = (show_watched_eps > 0 and show_total_eps > 0 and show_watched_eps >= show_total_eps)
         else:
-            watched_flag, resume_info, _, _ = _resolve_trakt_item_state(cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title, False, duration_sec, pb_map, has_trakt, watched_sets, db_obj)
+            watched_flag, resume_info, _, _ = _resolve_trakt_item_state(
+                cfg, item_id, canonical_id, imdb_id, tmdb_id, orig_title, base_title,
+                False, duration_sec, pb_map, has_trakt, watched_sets, db_obj, watched_cache, wc_stats,
+            )
         trakt_acc += time.perf_counter() - t_tk
 
         t_art = time.perf_counter()
@@ -1164,7 +1220,7 @@ def render_metas_directory(handle, addon_url, cfg, metas, default_type="movie", 
     total_ms = int((time.time() - t_r0) * 1000)
     diag(
         f"render_metas_directory source={source} from_progress={from_progress} rendered={count} "
-        f"next_ep_tasks=0 tmdb={tmdb_ms}ms trakt_read={trakt_read_ms}ms "
+        f"next_ep_tasks=0 wc_calls={wc_stats['calls']}(hits={wc_stats['hits']}) tmdb={tmdb_ms}ms trakt_read={trakt_read_ms}ms "
         f"li_loop={li_loop_ms}ms(trakt={int(trakt_acc*1000)}ms,art={int(art_acc*1000)}ms,url={int(url_acc*1000)}ms) "
         f"total={total_ms}ms"
     )
